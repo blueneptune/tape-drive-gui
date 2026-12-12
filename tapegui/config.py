@@ -9,8 +9,9 @@ from pathlib import Path
 
 APP_NAME = "TapeGUI"
 
-# Each LTFS command is an argv template. Placeholders: {letter}, {device},
-# {device_name} (e.g. TAPE0), {volume_name}. The first element is resolved
+# Each LTFS command is an argv template. Placeholders: {letter}, {address}
+# (LTFS drive address like 0.0.2.0, auto-detected via LtfsCmdDrives),
+# {device}, {device_name} (e.g. TAPE0), {volume_name}. The first element is resolved
 # against ltfs_dir when it is not an absolute path.
 #
 # These match IBM Spectrum Archive / LTFS Single Drive Edition for Windows.
@@ -18,7 +19,7 @@ APP_NAME = "TapeGUI"
 # in a terminal to see its usage, and adjust here if needed.
 DEFAULT_LTFS_COMMANDS: dict[str, list[str]] = {
     "drives":   ["LtfsCmdDrives.exe"],
-    "assign":   ["LtfsCmdAssign.exe", "{letter}", "{device_name}"],
+    "assign":   ["LtfsCmdAssign.exe", "{letter}", "{address}"],
     "unassign": ["LtfsCmdUnassign.exe", "{letter}"],
     "load":     ["LtfsCmdLoad.exe", "{letter}"],
     "eject":    ["LtfsCmdEject.exe", "{letter}"],
@@ -26,8 +27,14 @@ DEFAULT_LTFS_COMMANDS: dict[str, list[str]] = {
     "check":    ["LtfsCmdCheck.exe", "{letter}"],
 }
 
+# Earlier defaults that turned out wrong; saved copies are upgraded on load.
+OLD_LTFS_DEFAULTS: dict[str, list[list[str]]] = {
+    "assign": [["LtfsCmdAssign.exe", "{letter}", "{device_name}"]],
+}
+
 DEFAULTS = {
     "device": r"\\.\Tape0",
+    "ltfs_address": "",            # blank = detect with LtfsCmdDrives
     "ltfs_dir": r"C:\Program Files\IBM\LTFS",
     "ltfs_letter": "L",
     "ltfs_commands": DEFAULT_LTFS_COMMANDS,
@@ -59,8 +66,15 @@ class Config:
             except (OSError, json.JSONDecodeError):
                 return
             cmds = {**DEFAULT_LTFS_COMMANDS, **saved.pop("ltfs_commands", {})}
+            upgraded = False
+            for action, olds in OLD_LTFS_DEFAULTS.items():
+                if cmds.get(action) in olds:
+                    cmds[action] = DEFAULT_LTFS_COMMANDS[action]
+                    upgraded = True
             self.data.update(saved)
             self.data["ltfs_commands"] = cmds
+            if upgraded:
+                self.save()
         else:
             self.save()
 

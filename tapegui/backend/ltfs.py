@@ -69,17 +69,21 @@ class LtfsManager:
     # -------------------------------------------------------------- commands
 
     def build(self, action: str, **values) -> list[str]:
+        """Expand a command template. {address} shows as <auto> unless given;
+        run() resolves it from LtfsCmdDrives."""
         template = self.config["ltfs_commands"].get(action)
         if not template:
             raise TapeError(f"No LTFS command configured for '{action}'")
         device = values.pop("device", self.config["device"])
+        values.pop("drive_serial", None)
         m = re.search(r"(tape\d+)$", device, re.I)
         subs = {
             "letter": self.letter,
             "device": device,
             "device_name": m.group(1).upper() if m else device,
+            "address": self.config.data.get("ltfs_address", "").strip() or "<auto>",
             "volume_name": "",
-            **values,
+            **{k: v for k, v in values.items() if v is not None},
         }
         argv = [part.format(**subs) for part in template]
         exe = Path(argv[0])
@@ -88,8 +92,42 @@ class LtfsManager:
         # Drop options whose placeholder came out empty (e.g. "/N:").
         return [a for a in argv if not re.fullmatch(r"[-/][A-Za-z]+:?", a) or a in template]
 
+    # -------------------------------------------------------------- drive address
+
+    def drives(self) -> list[LtfsDrive]:
+        res = self._exec("drives", self.build("drives"))
+        if not res.ok:
+            raise TapeError(f"LtfsCmdDrives failed (exit code {res.returncode}):\n{res.output.strip()}")
+        return parse_drives(res.output)
+
+    def resolve_address(self, drive_serial: str = "") -> str:
+        """The LTFS drive address (e.g. 0.0.2.0): from settings if set, otherwise
+        from LtfsCmdDrives, matched by drive serial when several drives exist."""
+        fixed = self.config.data.get("ltfs_address", "").strip()
+        if fixed:
+            return fixed
+        found = self.drives()
+        if not found:
+            raise TapeError("LtfsCmdDrives lists no tape drives. Is the drive powered on, "
+                            "and not in use by another program?")
+        if drive_serial:
+            for d in found:
+                if d.serial.upper() == drive_serial.upper():
+                    return d.address
+        if len(found) == 1:
+            return found[0].address
+        raise TapeError("Several LTFS drives found; set the address in Settings:\n" +
+                        "\n".join(f"  {d.address}  serial {d.serial}" for d in found))
+
+    # -------------------------------------------------------------- running
+
     def run(self, action: str, timeout: int | None = None, **values) -> CommandResult:
-        argv = self.build(action, **values)
+        template = self.config["ltfs_commands"].get(action) or []
+        if any("{address}" in part for part in template) and not values.get("address"):
+            values["address"] = self.resolve_address(values.get("drive_serial", ""))
+        return self._exec(action, self.build(action, **values), timeout)
+
+    def _exec(self, action: str, argv: list[str], timeout: int | None = None) -> CommandResult:
         if not Path(argv[0]).exists():
             raise TapeError(f"LTFS tool not found: {argv[0]}\n"
                             "Check the LTFS folder in Settings.")
@@ -100,3 +138,30 @@ class LtfsManager:
         except subprocess.TimeoutExpired as e:
             raise TapeError(f"{Path(argv[0]).name} timed out") from e
         return CommandResult(argv, p.returncode, (p.stdout or "") + (p.stderr or ""))
+
+
+@dataclass
+class LtfsDrive:
+    address: str
+    serial: str
+    status: str
+    assigned: str     # drive letter, or "" if unassigned
+
+
+_DRIVE_LINE = re.compile(r"^\s*(?:([A-Za-z]):?\s+)?(\d+\.\d+\.\d+\.\d+)\s+(\S+)\s*(.*?)\s*$")
+
+
+def parse_drives(output: str) -> list[LtfsDrive]:
+    """Parse LtfsCmdDrives output:
+
+    Assigned   Address      Serial                   Status
+    ---------- ------------ ------------------------ --------------------
+               0.0.2.0      10WT165426               RESET
+    """
+    out = []
+    for line in output.splitlines():
+        m = _DRIVE_LINE.match(line)
+        if m:
+            out.append(LtfsDrive(m.group(2), m.group(3), m.group(4),
+                                 (m.group(1) or "").upper()))
+    return out

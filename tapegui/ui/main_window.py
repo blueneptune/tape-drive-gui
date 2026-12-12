@@ -259,6 +259,10 @@ class SettingsDialog(QDialog):
         self.letter.setFixedWidth(40)
         form.addRow("LTFS drive letter:", self.letter)
 
+        self.address = QLineEdit(config.data.get("ltfs_address", ""))
+        self.address.setPlaceholderText("auto-detect with LtfsCmdDrives (e.g. 0.0.2.0)")
+        form.addRow("LTFS drive address:", self.address)
+
         self.refresh = QSpinBox()
         self.refresh.setRange(3, 600)
         self.refresh.setSuffix(" s")
@@ -273,8 +277,8 @@ class SettingsDialog(QDialog):
 
         self.cmds = QPlainTextEdit(json.dumps(config["ltfs_commands"], indent=2))
         self.cmds.setStyleSheet("font-family: Consolas, monospace")
-        hint = QLabel("LTFS command templates. Placeholders: {letter}, {device}, {device_name}, "
-                      "{volume_name}. Run each tool with no arguments to see its exact syntax.")
+        hint = QLabel("LTFS command templates. Placeholders: {letter}, {address}, {device}, "
+                      "{device_name}, {volume_name}. Run each tool with no arguments to see its exact syntax.")
         hint.setWordWrap(True)
         reset = QPushButton("Reset commands to defaults")
         reset.clicked.connect(lambda: self.cmds.setPlainText(json.dumps(DEFAULT_LTFS_COMMANDS, indent=2)))
@@ -302,6 +306,7 @@ class SettingsDialog(QDialog):
             return
         self.config["ltfs_dir"] = self.ltfs_dir.text().strip()
         self.config["ltfs_letter"] = (self.letter.text().strip() or "L").upper()
+        self.config["ltfs_address"] = self.address.text().strip()
         self.config["auto_refresh_seconds"] = self.refresh.value()
         self.config["copy_buffer_mib"] = self.buffer.value()
         self.config["ltfs_commands"] = cmds

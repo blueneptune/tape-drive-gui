@@ -4,7 +4,10 @@ import pytest
 
 from tapegui.backend import scsi
 from tapegui.backend.base import AlertSeverity
-from tapegui.backend.ltfs import LtfsManager
+import json
+
+from tapegui.backend.base import TapeError
+from tapegui.backend.ltfs import CommandResult, LtfsManager, parse_drives
 from tapegui.catalog import Catalog
 from tapegui.config import Config
 from tapegui.copier import copy_items, plan_copy
@@ -133,6 +136,59 @@ def test_ltfs_build(tmp_path):
     cfg = Config(tmp_path / "s.json")
     cfg["ltfs_dir"] = "/opt/ltfs"
     m = LtfsManager(cfg)
-    assert m.build("assign", device=r"\\.\Tape0") == ["/opt/ltfs/LtfsCmdAssign.exe", "L", "TAPE0"]
+    assert m.build("assign") == ["/opt/ltfs/LtfsCmdAssign.exe", "L", "<auto>"]
+    assert m.build("assign", address="0.0.2.0")[-1] == "0.0.2.0"
     assert m.build("format", volume_name="BACKUP1")[-1] == "/N:BACKUP1"
     assert m.build("format")[1:] == ["L"]     # empty optional value is dropped
+
+
+REAL_DRIVES_OUTPUT = """Assigned   Address      Serial                   Status
+---------- ------------ ------------------------ --------------------
+           0.0.2.0      10WT165426               RESET
+"""
+
+
+def test_parse_drives_real_output():
+    d = parse_drives(REAL_DRIVES_OUTPUT)
+    assert len(d) == 1
+    assert (d[0].address, d[0].serial, d[0].status, d[0].assigned) == ("0.0.2.0", "10WT165426", "RESET", "")
+    d = parse_drives("L          0.0.2.0      10WT165426               MOUNTED\n"
+                     "           0.0.3.0      10WT999999               RESET")
+    assert d[0].assigned == "L" and d[1].address == "0.0.3.0"
+
+
+class FakeLtfs(LtfsManager):
+    def __init__(self, config, drives_output):
+        super().__init__(config)
+        self.drives_output, self.ran = drives_output, []
+
+    def _exec(self, action, argv, timeout=None):
+        self.ran.append(argv)
+        return CommandResult(argv, 0, self.drives_output if action == "drives" else "ok")
+
+
+def test_assign_resolves_address(tmp_path):
+    cfg = Config(tmp_path / "s.json")
+    m = FakeLtfs(cfg, REAL_DRIVES_OUTPUT)
+    res = m.run("assign")
+    assert res.argv[1:] == ["L", "0.0.2.0"]
+    assert m.run("load").argv[1:] == ["L"] and len(m.ran) == 3  # load needs no lookup
+
+    two = REAL_DRIVES_OUTPUT + "           0.0.3.0      10WT999999               RESET\n"
+    m = FakeLtfs(cfg, two)
+    assert m.run("assign", drive_serial="10wt999999").argv[-1] == "0.0.3.0"
+    with pytest.raises(TapeError, match="Several"):
+        m.run("assign")
+    cfg["ltfs_address"] = "1.2.3.4"
+    assert m.run("assign").argv[-1] == "1.2.3.4"
+
+
+def test_old_assign_default_is_upgraded(tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"ltfs_commands": {
+        "assign": ["LtfsCmdAssign.exe", "{letter}", "{device_name}"],
+        "load": ["Custom.exe", "{letter}"]}}))
+    cfg = Config(path)
+    assert cfg["ltfs_commands"]["assign"][-1] == "{address}"
+    assert cfg["ltfs_commands"]["load"] == ["Custom.exe", "{letter}"]   # user edits kept
+    assert "{address}" in path.read_text()

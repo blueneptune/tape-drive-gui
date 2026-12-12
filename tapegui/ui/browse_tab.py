@@ -178,14 +178,13 @@ class BrowseTab(QWidget):
         self.ltfs_running = True
         self.ctx.pause_polling(True)
         self._update_actions()
-        try:
-            argv = self.ctx.ltfs.build(action, **values)
-            self.ctx.log("> " + subprocess.list2cmdline(argv))
-        except Exception as e:  # noqa: BLE001
-            self.ctx.log(str(e))
+        st = self.ctx.last_status
+        if st and st.drive and st.drive.serial:
+            values["drive_serial"] = st.drive.serial   # picks the right drive if several
         t = Task(action, self.ctx.ltfs.run, action, **values)
 
         def done(res):
+            self.ctx.log("> " + subprocess.list2cmdline(res.argv))
             if action == "eject":
                 self.ctx.forget_cartridge()
             if res.output.strip():

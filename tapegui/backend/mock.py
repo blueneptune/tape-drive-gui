@@ -101,8 +101,7 @@ class MockLtfsManager(LtfsManager):
     def usage(self):
         return (2_300_000 << 20, 1_512_345 << 20) if self.is_mounted() else None
 
-    def run(self, action, timeout=None, **values):
-        argv = self.build(action, **values)
+    def _exec(self, action, argv, timeout=None):
         time.sleep(0.5)
         out = f"(mock) {action} OK"
         if action == "assign":
@@ -114,6 +113,9 @@ class MockLtfsManager(LtfsManager):
         elif action == "load":
             self.w.loaded = True
         elif action == "drives":
-            out = ("(mock) Drive    Serial       Assigned\n"
-                   f"TAPE0    10WT012345   {self.letter + ':' if self.w.ltfs_assigned else '-'}")
+            letter = self.letter if self.w.ltfs_assigned else ""
+            out = ("Assigned   Address      Serial                   Status\n"
+                   "---------- ------------ ------------------------ --------------------\n"
+                   f"{letter:<10} 0.0.2.0      10WT012345               "
+                   f"{'MOUNTED' if self.w.ltfs_assigned else 'RESET'}")
         return CommandResult(argv, 0, out)
