@@ -14,6 +14,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .base import TapeError
 
@@ -121,11 +122,22 @@ class LtfsManager:
 
     # -------------------------------------------------------------- running
 
-    def run(self, action: str, timeout: int | None = None, **values) -> CommandResult:
+    # Seconds before a stuck LTFS tool is given up on. Mounting or formatting
+    # a tape takes minutes; a full check of a large volume can take hours.
+    TIMEOUTS = {"drives": 60, "check": 4 * 3600}
+    DEFAULT_TIMEOUT = 30 * 60
+
+    def run(self, action: str, timeout: int | None = None,
+            on_start: Callable[[list[str]], None] | None = None, **values) -> CommandResult:
         template = self.config["ltfs_commands"].get(action) or []
         if any("{address}" in part for part in template) and not values.get("address"):
             values["address"] = self.resolve_address(values.get("drive_serial", ""))
-        return self._exec(action, self.build(action, **values), timeout)
+        argv = self.build(action, **values)
+        if on_start:
+            on_start(argv)
+        if timeout is None:
+            timeout = self.TIMEOUTS.get(action, self.DEFAULT_TIMEOUT)
+        return self._exec(action, argv, timeout)
 
     def _exec(self, action: str, argv: list[str], timeout: int | None = None) -> CommandResult:
         if not Path(argv[0]).exists():
@@ -133,10 +145,13 @@ class LtfsManager:
                             "Check the LTFS folder in Settings.")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
+            # stdin=DEVNULL: if a tool ever prompts (y/n), it gets EOF instead of hanging.
             p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+                               stdin=subprocess.DEVNULL,
                                creationflags=flags, errors="replace")
         except subprocess.TimeoutExpired as e:
-            raise TapeError(f"{Path(argv[0]).name} timed out") from e
+            raise TapeError(f"{Path(argv[0]).name} gave no result after {timeout // 60} minutes "
+                            "and was stopped. Check the drive with “LTFS drives”.") from e
         return CommandResult(argv, p.returncode, (p.stdout or "") + (p.stderr or ""))
 
 

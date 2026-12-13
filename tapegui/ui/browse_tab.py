@@ -3,9 +3,10 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QDir, Qt, QUrl
+from PySide6.QtCore import QDir, Qt, QTimer, QUrl
 from PySide6.QtGui import QAbstractFileIconProvider, QDesktopServices
 from PySide6.QtWidgets import (QAbstractItemView,
                                QFileDialog, QFileSystemModel, QHBoxLayout, QHeaderView,
@@ -181,10 +182,23 @@ class BrowseTab(QWidget):
         st = self.ctx.last_status
         if st and st.drive and st.drive.serial:
             values["drive_serial"] = st.drive.serial   # picks the right drive if several
-        t = Task(action, self.ctx.ltfs.run, action, **values)
+        t = Task(action, lambda task: self.ctx.ltfs.run(action, on_start=task.report, **values),
+                 with_task=True)
+        started = time.monotonic()
+
+        def tick():
+            s = int(time.monotonic() - started)
+            hint = "  (mounting or formatting a tape can take a few minutes)" if s > 20 else ""
+            self.ltfs_status.setText(f"LTFS: running {action}… {s // 60}:{s % 60:02}{hint}")
+        timer = QTimer(self)
+        timer.timeout.connect(tick)
+        timer.start(1000)
+        tick()
+
+        def on_start(argv):
+            self.ctx.log("> " + subprocess.list2cmdline(argv))
 
         def done(res):
-            self.ctx.log("> " + subprocess.list2cmdline(res.argv))
             if action == "eject":
                 self.ctx.forget_cartridge()
             if res.output.strip():
@@ -199,11 +213,14 @@ class BrowseTab(QWidget):
             QMessageBox.warning(self, "LTFS", msg)
 
         def finished():
+            timer.stop()
+            timer.deleteLater()
             self.ltfs_running = False
             self.ctx.pause_polling(False)
             self.refresh_mount()
             self.ctx.refresh_drive()
 
+        t.progress.connect(on_start)
         t.done.connect(done)
         t.failed.connect(failed)
         t.finished.connect(finished)
