@@ -41,9 +41,22 @@ Development: `uv run pytest` runs the tests. Add a dependency with
   Unassign, Format, Check), then shows the mounted volume. Copies run in a
   single stream with large buffers, which suits tape, and report progress,
   speed and ETA. Unchanged files are skipped.
-- **Catalog**: "Add to catalog" on a mounted tape records its file list in
-  SQLite. Indexing only reads LTFS's in-memory index, so the tape doesn't move.
-  You can then search every tape you've indexed, with nothing loaded.
+- **Catalog**: an offline, Explorer-style view of every tape you've added
+  with "Add to catalog" on the Browse tab. Tapes and folders are on the left,
+  and the folder contents on the right, with sizes and file counts per folder.
+  Search runs across all tapes, and double-clicking a result opens its folder.
+  Right-click → "Copy from tape…" restores straight off the tape if it's the one
+  mounted; otherwise it tells you which tape to insert. Indexing only reads
+  LTFS's in-memory index, so the tape doesn't move.
+
+### Backing up the catalog
+
+The catalog is a single SQLite file, `%APPDATA%\TapeGUI\catalog.db`.
+**Catalog file → Back up catalog…** writes a consistent copy (safe while the app
+is running). Keep one somewhere other than this PC. The app also makes automatic
+copies in `%APPDATA%\TapeGUI\catalog-backups\` (the newest 20) before
+re-indexing a tape, removing one, or restoring. **Restore from backup…** checks
+the file, saves the current catalog first, and then swaps it in.
 
 ## The drive can only have one owner
 
@@ -63,7 +76,7 @@ arguments in a terminal (for example `"C:\Program Files\IBM\LTFS\LtfsCmdAssign.e
 and adjust the template. The exact command line and its output are shown
 in the Log panel.
 
-Files: `%APPDATA%\TapeGUI\settings.json` and `%APPDATA%\TapeGUI\catalog.db`.
+Files: `%APPDATA%\TapeGUI\settings.json`, `catalog.db` and `catalog-backups\`.
 
 ## Layout
 

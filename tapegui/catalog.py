@@ -5,6 +5,7 @@ memory, so it does not move the tape.
 """
 from __future__ import annotations
 
+import datetime as dt
 import os
 import sqlite3
 import time
@@ -28,15 +29,41 @@ CREATE TABLE IF NOT EXISTS tapes (
     indexed_at   REAL
 );
 CREATE TABLE IF NOT EXISTS files (
-    tape_id INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
-    path    TEXT NOT NULL,
-    size    INTEGER NOT NULL,
-    mtime   REAL,
-    is_dir  INTEGER NOT NULL DEFAULT 0
+    tape_id     INTEGER NOT NULL REFERENCES tapes(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,              -- relative, "/"-separated, e.g. "Photos/2019/a.jpg"
+    size        INTEGER NOT NULL,           -- folders: total bytes of everything inside
+    mtime       REAL,
+    is_dir      INTEGER NOT NULL DEFAULT 0,
+    parent      TEXT,                       -- folder path, "" for the top of the tape
+    files_below INTEGER                     -- folders: number of files inside (recursive)
 );
 CREATE INDEX IF NOT EXISTS files_tape ON files(tape_id);
 CREATE INDEX IF NOT EXISTS files_path ON files(path);
 """
+# Created after the upgrade below, because older catalogs lack the column.
+PARENT_INDEX = "CREATE INDEX IF NOT EXISTS files_parent ON files(tape_id, parent)"
+
+
+def parent_of(path: str) -> str:
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def with_rollups(rows: list[tuple]) -> list[tuple]:
+    """(path, size, mtime, is_dir) -> (path, size, mtime, is_dir, parent, files_below),
+    where a folder's size and files_below cover everything beneath it."""
+    sizes: dict[str, int] = {}
+    counts: dict[str, int] = {}
+    for path, size, _m, is_dir in rows:
+        if is_dir:
+            continue
+        d = parent_of(path)
+        while d:
+            sizes[d] = sizes.get(d, 0) + size
+            counts[d] = counts.get(d, 0) + 1
+            d = parent_of(d)
+    return [(path, sizes.get(path, 0) if is_dir else size, mtime, is_dir, parent_of(path),
+             counts.get(path, 0) if is_dir else None)
+            for path, size, mtime, is_dir in rows]
 
 
 @dataclass
@@ -59,6 +86,20 @@ class TapeRecord:
 
 
 @dataclass
+class Entry:
+    """One item in a folder listing."""
+    path: str
+    size: int          # folders: total size of contents
+    mtime: float
+    is_dir: bool
+    files_below: int   # folders only
+
+    @property
+    def name(self) -> str:
+        return self.path.rsplit("/", 1)[-1]
+
+
+@dataclass
 class FileHit:
     tape: str
     path: str
@@ -69,10 +110,32 @@ class FileHit:
 
 
 class Catalog:
+    AUTO_BACKUPS_KEPT = 20
+
     def __init__(self, path: Path):
         self.path = Path(path)
         with closing(self._conn()) as c:
             c.executescript(SCHEMA)
+            self._upgrade(c)
+            c.execute(PARENT_INDEX)
+            c.commit()
+
+    @staticmethod
+    def _upgrade(c: sqlite3.Connection):
+        """Add parent/files_below to catalogs made by older versions."""
+        cols = {r[1] for r in c.execute("PRAGMA table_info(files)")}
+        if "parent" in cols:
+            return
+        with c:
+            c.execute("ALTER TABLE files ADD COLUMN parent TEXT")
+            c.execute("ALTER TABLE files ADD COLUMN files_below INTEGER")
+            for (tape_id,) in c.execute("SELECT id FROM tapes").fetchall():
+                rows = c.execute("SELECT path, size, mtime, is_dir FROM files WHERE tape_id=?",
+                                 (tape_id,)).fetchall()
+                c.executemany(
+                    "UPDATE files SET size=?, parent=?, files_below=? WHERE tape_id=? AND path=?",
+                    ((size, parent, below, tape_id, path)
+                     for path, size, _m, _d, parent, below in with_rollups(rows)))
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30)
@@ -92,11 +155,15 @@ class Catalog:
                            capacity_mib=r[7] or 0, file_count=r[8] or 0,
                            total_bytes=r[9] or 0, indexed_at=r[10] or 0.0) for r in rows]
 
+    def tape(self, tape_id: int) -> TapeRecord | None:
+        return next((t for t in self.tapes() if t.id == tape_id), None)
+
     def update_tape(self, tape_id: int, label: str, notes: str):
         with closing(self._conn()) as c, c:
             c.execute("UPDATE tapes SET label=?, notes=? WHERE id=?", (label, notes, tape_id))
 
     def delete_tape(self, tape_id: int):
+        self.auto_backup("before-remove")
         with closing(self._conn()) as c, c:
             c.execute("DELETE FROM tapes WHERE id=?", (tape_id,))
 
@@ -140,6 +207,7 @@ class Catalog:
             if progress:
                 progress(count, d.as_posix())
 
+        self.auto_backup("before-index")
         with closing(self._conn()) as c, c:
             c.execute(
                 "INSERT INTO tapes (key, serial, barcode, volume_name, capacity_mib, file_count, "
@@ -152,9 +220,26 @@ class Catalog:
                 (key, serial, barcode, volume_name, capacity_mib, count, total, time.time()))
             tape_id = c.execute("SELECT id FROM tapes WHERE key=?", (key,)).fetchone()[0]
             c.execute("DELETE FROM files WHERE tape_id=?", (tape_id,))
-            c.executemany("INSERT INTO files (tape_id, path, size, mtime, is_dir) VALUES (?,?,?,?,?)",
-                          ((tape_id, *r) for r in rows))
+            c.executemany("INSERT INTO files (tape_id, path, size, mtime, is_dir, parent, files_below) "
+                          "VALUES (?,?,?,?,?,?,?)",
+                          ((tape_id, *r) for r in with_rollups(rows)))
         return count
+
+    # ---------------------------------------------------------------- browse
+
+    def list_dir(self, tape_id: int, folder: str = "", dirs_only: bool = False) -> list[Entry]:
+        """Direct children of `folder` ("" = top of the tape), folders first."""
+        sql = ("SELECT path, size, mtime, is_dir, files_below FROM files "
+               "WHERE tape_id=? AND parent=?" + (" AND is_dir=1" if dirs_only else "") +
+               " ORDER BY is_dir DESC, path COLLATE NOCASE")
+        with closing(self._conn()) as c:
+            rows = c.execute(sql, (tape_id, folder.strip("/"))).fetchall()
+        return [Entry(r[0], r[1], r[2] or 0, bool(r[3]), r[4] or 0) for r in rows]
+
+    def has_subfolders(self, tape_id: int, folder: str) -> bool:
+        with closing(self._conn()) as c:
+            return c.execute("SELECT 1 FROM files WHERE tape_id=? AND parent=? AND is_dir=1 LIMIT 1",
+                             (tape_id, folder)).fetchone() is not None
 
     # ---------------------------------------------------------------- search
 
@@ -173,3 +258,60 @@ class Catalog:
         with closing(self._conn()) as c:
             rows = c.execute(sql, (*args, limit)).fetchall()
         return [FileHit(r[0], r[1], r[2], r[3] or 0, bool(r[4]), r[5]) for r in rows]
+
+    # ---------------------------------------------------------------- backup
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.path.parent / "catalog-backups"
+
+    def backup_to(self, dest: str | Path) -> Path:
+        """Consistent copy of the catalog (safe while it's in use)."""
+        dest = Path(dest)
+        tmp = dest.with_name(dest.name + ".partial")
+        tmp.unlink(missing_ok=True)
+        with closing(self._conn()) as src, closing(sqlite3.connect(tmp)) as dst:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode = DELETE")   # single self-contained file
+        os.replace(tmp, dest)
+        return dest
+
+    def auto_backup(self, reason: str = "auto") -> Path | None:
+        """Timestamped copy in catalog-backups/, keeping the newest AUTO_BACKUPS_KEPT."""
+        with closing(self._conn()) as c:
+            if c.execute("SELECT COUNT(*) FROM tapes").fetchone()[0] == 0:
+                return None          # nothing worth keeping yet
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        out = self.backup_to(self.backup_dir / f"catalog-{stamp}-{reason}.db")
+        old = sorted(self.backup_dir.glob("catalog-*.db"))
+        for f in old[:-self.AUTO_BACKUPS_KEPT]:
+            f.unlink(missing_ok=True)
+        return out
+
+    @staticmethod
+    def check_backup(path: str | Path) -> int:
+        """Validate a catalog file; returns its tape count or raises ValueError."""
+        try:
+            with closing(sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)) as c:
+                tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"tapes", "files"} <= tables:
+                    raise ValueError("This file isn't a tape catalog.")
+                if c.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("This catalog file is damaged.")
+                return c.execute("SELECT COUNT(*) FROM tapes").fetchone()[0]
+        except sqlite3.DatabaseError as e:
+            raise ValueError(f"Can't read this file as a catalog: {e}") from e
+
+    def restore_from(self, src: str | Path) -> int:
+        """Replace the catalog with a backup (the current one is backed up first)."""
+        n = self.check_backup(src)
+        self.auto_backup("before-restore")
+        with closing(sqlite3.connect(f"file:{Path(src).as_posix()}?mode=ro", uri=True)) as s, \
+                closing(self._conn()) as d:
+            s.backup(d)
+        with closing(self._conn()) as c:       # backups from older versions
+            self._upgrade(c)
+            c.execute(PARENT_INDEX)
+            c.commit()
+        return n

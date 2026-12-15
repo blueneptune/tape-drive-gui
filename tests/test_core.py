@@ -204,3 +204,78 @@ def test_folder_name_problem():
     assert "reserved" in folder_name_problem("LPT1.txt")
     assert "end with" in folder_name_problem("name.")
     assert folder_name_problem("") is not None
+
+
+def _make_volume(root):
+    (root / "Photos" / "2019").mkdir(parents=True)
+    (root / "Photos" / "2019" / "a.jpg").write_bytes(b"x" * 100)
+    (root / "Photos" / "b.jpg").write_bytes(b"x" * 50)
+    (root / "Empty").mkdir()
+    (root / "notes.txt").write_bytes(b"x" * 7)
+
+
+def test_catalog_list_dir_and_folder_totals(tmp_path):
+    vol = tmp_path / "vol"
+    _make_volume(vol)
+    cat = Catalog(tmp_path / "c.db")
+    cat.index_volume(str(vol), serial="S1")
+    tid = cat.tapes()[0].id
+    top = cat.list_dir(tid, "")
+    assert [(e.name, e.is_dir) for e in top] == [("Empty", True), ("Photos", True), ("notes.txt", False)]
+    photos = next(e for e in top if e.name == "Photos")
+    assert photos.size == 150 and photos.files_below == 2
+    assert [e.name for e in cat.list_dir(tid, "Photos")] == ["2019", "b.jpg"]
+    assert [e.name for e in cat.list_dir(tid, "Photos", dirs_only=True)] == ["2019"]
+    assert cat.has_subfolders(tid, "Photos") and not cat.has_subfolders(tid, "Empty")
+
+
+def test_catalog_upgrades_old_schema(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    c = sqlite3.connect(db)
+    c.executescript("""
+        CREATE TABLE tapes (id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, serial TEXT, barcode TEXT,
+            volume_name TEXT, label TEXT, notes TEXT, capacity_mib INTEGER, file_count INTEGER,
+            total_bytes INTEGER, indexed_at REAL);
+        CREATE TABLE files (tape_id INTEGER NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
+            mtime REAL, is_dir INTEGER NOT NULL DEFAULT 0);
+        INSERT INTO tapes (id, key) VALUES (1, 'S1');
+        INSERT INTO files VALUES (1, 'Docs', 0, 0, 1), (1, 'Docs/a.txt', 10, 0, 0),
+                                 (1, 'Docs/b.txt', 5, 0, 0), (1, 'top.txt', 1, 0, 0);
+    """)
+    c.commit()
+    c.close()
+    cat = Catalog(db)
+    top = cat.list_dir(1, "")
+    assert [(e.name, e.size, e.files_below) for e in top] == [("Docs", 15, 2), ("top.txt", 1, 0)]
+    assert [e.name for e in cat.list_dir(1, "Docs")] == ["a.txt", "b.txt"]
+
+
+def test_catalog_backup_restore(tmp_path):
+    vol = tmp_path / "vol"
+    _make_volume(vol)
+    cat = Catalog(tmp_path / "c.db")
+    assert cat.auto_backup() is None                     # empty catalog: nothing to keep
+    cat.index_volume(str(vol), serial="S1", barcode="AAA001L6")
+    out = cat.backup_to(tmp_path / "copy.db")
+    assert Catalog.check_backup(out) == 1
+    cat.delete_tape(cat.tapes()[0].id)                   # auto-backs up first
+    assert cat.tapes() == []
+    assert any("before-remove" in p.name for p in cat.backup_dir.iterdir())
+    assert cat.restore_from(out) == 1
+    assert cat.tapes()[0].barcode == "AAA001L6"
+    assert [e.name for e in cat.list_dir(cat.tapes()[0].id, "Photos")] == ["2019", "b.jpg"]
+    (tmp_path / "junk.db").write_bytes(b"not a database at all" * 100)
+    with pytest.raises(ValueError):
+        Catalog.check_backup(tmp_path / "junk.db")
+
+
+def test_auto_backup_keeps_newest(tmp_path):
+    vol = tmp_path / "vol"
+    _make_volume(vol)
+    cat = Catalog(tmp_path / "c.db")
+    cat.AUTO_BACKUPS_KEPT = 3
+    cat.index_volume(str(vol), serial="S1")
+    for _ in range(6):
+        cat.auto_backup()
+    assert len(list(cat.backup_dir.glob("catalog-*.db"))) == 3

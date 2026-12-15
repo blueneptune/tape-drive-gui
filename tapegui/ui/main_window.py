@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import sys
 
 from PySide6.QtCore import Qt, QTimer
@@ -165,6 +166,43 @@ class MainWindow(QMainWindow):
         t.done.connect(done)
         t.failed.connect(self.log)
         self.runner.start(t)
+
+    # ------------------------------------------------------------ catalog → tape
+
+    def mounted_tape_matches(self, tape) -> bool:
+        """Is `tape` (a catalog record) the LTFS volume mounted right now?"""
+        if not self.ltfs.is_mounted():
+            return False
+        c = self.last_cartridge
+        if c and c.serial and tape.serial:
+            return c.serial.upper() == tape.serial.upper()
+        label = self.ltfs.volume_label()
+        return bool(label and tape.volume_name and label == tape.volume_name)
+
+    def restore_from_catalog(self, tape, rel_paths: list[str]):
+        name = tape.display_name
+        barcode = f" (barcode {tape.barcode})" if tape.barcode and tape.barcode != name else ""
+        if not self.mounted_tape_matches(tape):
+            QMessageBox.information(
+                self, "Copy from tape",
+                f"These files are on tape “{name}”{barcode}.\n\n"
+                "Insert that tape, click Assign / Mount on the Browse tab, then try again.")
+            return
+        root = self.ltfs.root()
+        sources = [os.path.join(root, *p.split("/")) for p in rel_paths]
+        missing = [p for p, s in zip(rel_paths, sources) if not os.path.exists(s)]
+        if missing:
+            QMessageBox.warning(
+                self, "Copy from tape",
+                "Some items in the catalog aren't on the mounted tape (the catalog may be out of date; "
+                "use Add to catalog to refresh it):\n\n" + "\n".join("/" + m for m in missing[:15]))
+            sources = [s for s in sources if os.path.exists(s)]
+            if not sources:
+                return
+        dest = QFileDialog.getExistingDirectory(self, "Copy from tape to…")
+        if dest:
+            self.tabs.setCurrentWidget(self.browse_tab)   # progress shows there
+            self.browse_tab._start_copy("Restore", sources, dest)
 
     # ------------------------------------------------------------ catalog indexing
 
