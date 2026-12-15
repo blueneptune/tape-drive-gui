@@ -6,15 +6,89 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QDir, Qt, QTimer, QUrl
+from PySide6.QtCore import QDir, QModelIndex, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAbstractFileIconProvider, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView,
-                               QFileDialog, QFileSystemModel, QHBoxLayout, QHeaderView,
-                               QInputDialog, QLabel, QMessageBox, QProgressBar,
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFileSystemModel,
+                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMenu,
+                               QMessageBox, QProgressBar,
                                QPushButton, QStackedWidget, QTreeView, QVBoxLayout, QWidget)
 
 from ..copier import copy_items, fmt_bytes, plan_copy
 from .tasks import Task
+
+
+INVALID_NAME_CHARS = set('<>:"/\\|?*')
+
+
+def folder_name_problem(name: str) -> str | None:
+    """Why `name` can't be a folder name on Windows/LTFS, or None if it's fine."""
+    if not name:
+        return "Enter a folder name."
+    bad = sorted(set(c for c in name if c in INVALID_NAME_CHARS or ord(c) < 32))
+    if bad:
+        return "A folder name can't contain: " + " ".join(bad)
+    if name != name.rstrip(" ."):
+        return "A folder name can't end with a space or a dot."
+    if name.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                                      *(f"LPT{i}" for i in range(1, 10))}:
+        return f"“{name}” is a reserved name on Windows."
+    return None
+
+
+class TapeTree(QTreeView):
+    """Tree that clears the selection on a click in empty space (= tape root)
+    and accepts files dragged in from Explorer."""
+    files_dropped = Signal(list, QModelIndex)
+
+    def __init__(self):
+        super().__init__()
+        self.user_input = False   # True while handling the user's own clicks/keys
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+
+    def _as_user(self, fn, *args):
+        self.user_input = True
+        try:
+            fn(*args)
+        finally:
+            self.user_input = False
+
+    def mousePressEvent(self, e):
+        def press():
+            if not self.indexAt(e.position().toPoint()).isValid():
+                self.clearSelection()
+                self.setCurrentIndex(QModelIndex())
+            super(TapeTree, self).mousePressEvent(e)
+        self._as_user(press)
+
+    def mouseReleaseEvent(self, e):
+        self._as_user(super().mouseReleaseEvent, e)
+
+    def keyPressEvent(self, e):
+        self._as_user(super().keyPressEvent, e)
+
+    def _local_paths(self, e) -> list[str]:
+        md = e.mimeData()
+        return [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+
+    def dragEnterEvent(self, e):
+        if self._local_paths(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self._local_paths(e):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        paths = self._local_paths(e)
+        if paths:
+            e.acceptProposedAction()
+            self.files_dropped.emit(paths, self.indexAt(e.position().toPoint()))
 
 
 class BrowseTab(QWidget):
@@ -23,6 +97,8 @@ class BrowseTab(QWidget):
         self.ctx = ctx
         self.copy_task: Task | None = None
         self.mounted_root: str | None = None
+        self.target_dir: str | None = None      # where "copy to tape" goes; None = root
+        self._pending_select: str | None = None
 
         # ---- LTFS bar
         self.ltfs_status = QLabel("LTFS: —")
@@ -56,13 +132,39 @@ class BrowseTab(QWidget):
         self.model.setFilter(QDir.AllEntries | QDir.NoDotAndDotDot | QDir.Hidden | QDir.System)
         self.model.setReadOnly(True)
 
-        self.tree = QTreeView()
+        self.tree = TapeTree()
         self.tree.setModel(self.model)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setSortingEnabled(True)
         self.tree.sortByColumn(0, Qt.AscendingOrder)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tree.selectionModel().selectionChanged.connect(self._update_actions)
+        self.tree.selectionModel().currentChanged.connect(self._current_changed)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._context_menu)
+        self.tree.files_dropped.connect(self._dropped)
+        self.model.directoryLoaded.connect(self._directory_loaded)
+
+        # ---- destination bar: where "copy to tape" writes
+        self.target_label = QLabel("")
+        self.target_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.btn_up = QPushButton("Up")
+        self.btn_root = QPushButton("Tape root")
+        self.btn_mkdir = QPushButton("New folder…")
+        self.btn_up.setToolTip("Make the parent folder the destination")
+        self.btn_root.setToolTip("Make the top of the tape the destination")
+        self.btn_mkdir.setToolTip("Create a folder inside the destination and make it the new destination")
+        self.btn_up.clicked.connect(self.go_up)
+        self.btn_root.clicked.connect(lambda: self.set_target(None))
+        self.btn_mkdir.clicked.connect(self.make_folder)
+        dest = QHBoxLayout()
+        dest.addWidget(QLabel("<b>Copy to tape goes into:</b>"))
+        dest.addWidget(self.target_label, 1)
+        for b in (self.btn_up, self.btn_root, self.btn_mkdir):
+            dest.addWidget(b)
+        self.dest_box = QWidget()
+        self.dest_box.setLayout(dest)
+        self.dest_box.setContentsMargins(0, 0, 0, 0)
 
         self.placeholder = QLabel("No LTFS volume mounted.\n\n"
                                   "Insert an LTFS tape and click “Assign / Mount”.")
@@ -76,18 +178,19 @@ class BrowseTab(QWidget):
         self.btn_restore = QPushButton("Copy from tape…")
         self.btn_backup_files = QPushButton("Copy files to tape…")
         self.btn_backup_dir = QPushButton("Copy folder to tape…")
-        self.btn_mkdir = QPushButton("New folder")
         self.btn_index = QPushButton("Add to catalog")
         self.btn_explorer = QPushButton("Open in Explorer")
         self.btn_restore.clicked.connect(self.copy_from_tape)
         self.btn_backup_files.clicked.connect(lambda: self.copy_to_tape(folder=False))
         self.btn_backup_dir.clicked.connect(lambda: self.copy_to_tape(folder=True))
-        self.btn_mkdir.clicked.connect(self.make_folder)
         self.btn_index.clicked.connect(lambda: self.ctx.index_current_volume())
         self.btn_explorer.clicked.connect(self.open_explorer)
         actions = QHBoxLayout()
-        for b in (self.btn_restore, self.btn_backup_files, self.btn_backup_dir, self.btn_mkdir):
+        for b in (self.btn_restore, self.btn_backup_files, self.btn_backup_dir):
             actions.addWidget(b)
+        hint = QLabel("Tip: drag files from Explorer onto a folder, or right-click for more")
+        hint.setStyleSheet("color: gray")
+        actions.addWidget(hint)
         actions.addStretch(1)
         actions.addWidget(self.btn_index)
         actions.addWidget(self.btn_explorer)
@@ -107,6 +210,7 @@ class BrowseTab(QWidget):
 
         lay = QVBoxLayout(self)
         lay.addLayout(bar)
+        lay.addWidget(self.dest_box)
         lay.addWidget(self.stack, 1)
         lay.addLayout(actions)
         lay.addWidget(self.progress_box)
@@ -135,13 +239,22 @@ class BrowseTab(QWidget):
                 self.mounted_root = root
                 self.tree.setRootIndex(self.model.setRootPath(root))
                 self.tree.setColumnWidth(0, 400)
+                if self.target_dir and not os.path.isdir(self.target_dir):
+                    self.target_dir = None
+                if self.target_dir:
+                    self._pending_select = self.target_dir
+                    self._try_select_pending()
             self.stack.setCurrentWidget(self.tree)
+            self.dest_box.show()
         else:
             self.ltfs_status.setText(f"LTFS: not mounted (drive letter {ltfs.letter}:)")
             if self.mounted_root is not None:
                 self.mounted_root = None
                 self.model.setRootPath("")
+            self.target_dir = None
             self.stack.setCurrentWidget(self.placeholder)
+            self.dest_box.hide()
+        self._show_target()
         self._update_actions()
 
     def _update_actions(self):
@@ -149,8 +262,9 @@ class BrowseTab(QWidget):
         copying = self.copy_task is not None
         has_sel = bool(self.tree.selectionModel().selectedRows(0))
         self.btn_restore.setEnabled(mounted and has_sel and not copying)
-        for b in (self.btn_backup_files, self.btn_backup_dir, self.btn_mkdir):
+        for b in (self.btn_backup_files, self.btn_backup_dir, self.btn_mkdir, self.btn_root):
             b.setEnabled(mounted and not copying)
+        self.btn_up.setEnabled(mounted and not copying and self.target_dir is not None)
         self.btn_index.setEnabled(mounted and not copying)
         self.btn_explorer.setEnabled(mounted)
         for b in self.ltfs_buttons.values():
@@ -232,11 +346,119 @@ class BrowseTab(QWidget):
         return [self.model.filePath(i) for i in self.tree.selectionModel().selectedRows(0)]
 
     def _current_dir(self) -> str:
-        idx = self.tree.currentIndex()
+        """The destination for copies to tape and new folders."""
+        return self.target_dir or self.mounted_root
+
+    # ------------------------------------------------------------ destination
+
+    def _dir_for_index(self, idx) -> str | None:
+        if not idx.isValid():
+            return None
+        p = self.model.filePath(idx)
+        return p if self.model.isDir(idx) else os.path.dirname(p)
+
+    def _current_changed(self, idx, _prev):
+        # Clicking a folder makes it the destination; clicking a file, its folder.
+        if not self.tree.user_input:
+            return   # moved by the model (rows removed/reloaded), not by the user
+        self._pending_select = None      # the user's own choice wins
         if idx.isValid():
-            p = self.model.filePath(idx)
-            return p if self.model.isDir(idx) else os.path.dirname(p)
-        return self.mounted_root
+            self.set_target(self._dir_for_index(idx), select=False)
+        elif not self.tree.selectionModel().hasSelection():
+            self.set_target(None, select=False)
+
+    def set_target(self, path: str | None, select: bool = True):
+        if path and self.mounted_root and os.path.normcase(os.path.normpath(path)) == \
+                os.path.normcase(os.path.normpath(self.mounted_root)):
+            path = None
+        self.target_dir = path
+        self._show_target()
+        self._update_actions()
+        if select:
+            if path:
+                self._pending_select = path
+                self._try_select_pending()
+            else:
+                self.tree.clearSelection()
+                self.tree.setCurrentIndex(QModelIndex())
+
+    def _show_target(self):
+        if not self.mounted_root:
+            self.target_label.setText("")
+            return
+        root = self.mounted_root.rstrip("/\\")
+        if self.target_dir:
+            rel = os.path.relpath(self.target_dir, self.mounted_root).replace("\\", "/")
+            self.target_label.setText(root + " / " + " / ".join(rel.split("/")))
+        else:
+            self.target_label.setText(root + "  (top of the tape)")
+
+    def _try_select_pending(self):
+        # The pending path stays set until its parent folder's listing has
+        # loaded (see _directory_loaded): a scan that started before the folder
+        # existed can still arrive and drop the row we just highlighted.
+        path = self._pending_select
+        if path:
+            idx = self.model.index(path)
+            if idx.isValid():
+                self._select_index(idx)
+
+    def _directory_loaded(self, loaded: str):
+        path = self._pending_select
+        if not path:
+            return
+        norm = lambda p: os.path.normcase(os.path.normpath(p))  # noqa: E731
+        self._try_select_pending()
+        if norm(loaded) == norm(os.path.dirname(os.path.normpath(path))) and \
+                self.tree.currentIndex().isValid():
+            self._pending_select = None
+
+    def _select_index(self, idx):
+        """Highlight idx in the tree without re-triggering destination changes."""
+        parent = idx.parent()
+        while parent.isValid() and parent != self.tree.rootIndex():
+            self.tree.expand(parent)
+            parent = parent.parent()
+        sm = self.tree.selectionModel()
+        sm.blockSignals(True)
+        self.tree.setCurrentIndex(idx)
+        sm.blockSignals(False)
+        self.tree.viewport().update()
+        self.tree.scrollTo(idx)
+
+    def go_up(self):
+        if self.target_dir:
+            self.set_target(os.path.dirname(os.path.normpath(self.target_dir)))
+
+    def _context_menu(self, pos):
+        if not self.mounted_root or self.copy_task:
+            return
+        idx = self.tree.indexAt(pos)
+        folder = self._dir_for_index(idx) if idx.isValid() else None
+        if idx.isValid():
+            self.set_target(folder, select=False)
+        else:
+            self.set_target(None)
+        where = os.path.basename(os.path.normpath(folder)) if folder else "tape root"
+        menu = QMenu(self)
+        menu.addAction(f"New folder in “{where}”…", self.make_folder)
+        menu.addAction(f"Copy files into “{where}”…", lambda: self.copy_to_tape(folder=False))
+        menu.addAction(f"Copy a folder into “{where}”…", lambda: self.copy_to_tape(folder=True))
+        if self._selected_paths():
+            menu.addSeparator()
+            menu.addAction("Copy selected from tape…", self.copy_from_tape)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def _dropped(self, paths: list[str], idx):
+        if not self.mounted_root or self.copy_task:
+            return
+        root = os.path.normcase(os.path.abspath(self.mounted_root))
+        if any(os.path.normcase(os.path.abspath(p)).startswith(root) for p in paths):
+            QMessageBox.information(self, "Copy to tape", "Those files are already on the tape.")
+            return
+        target = self._dir_for_index(idx) if idx.isValid() else None
+        self.set_target(target)
+        self._start_copy("Backup", paths, self._current_dir(), to_tape=True)
 
     def copy_from_tape(self):
         sources = self._selected_paths()
@@ -327,13 +549,31 @@ class BrowseTab(QWidget):
 
     def make_folder(self):
         base = self._current_dir()
-        name, ok = QInputDialog.getText(self, "New folder", f"New folder in {base}:")
-        if ok and name.strip():
-            try:
-                os.makedirs(os.path.join(base, name.strip()), exist_ok=False)
-            except OSError as e:
-                QMessageBox.warning(self, "New folder", str(e))
-            self.refresh_mount(reload=True)
+        rel = os.path.relpath(base, self.mounted_root)
+        where = "the top of the tape" if rel == "." else f"“{rel}”"
+        name, ok = QInputDialog.getText(self, "New folder", f"New folder in {where}:")
+        if not ok:
+            return
+        name = name.strip()
+        problem = folder_name_problem(name)
+        if problem:
+            QMessageBox.warning(self, "New folder", problem)
+            return
+        path = os.path.join(base, name)
+        if os.path.exists(path):
+            QMessageBox.information(self, "New folder", f"“{name}” already exists; it is now the destination.")
+            self.set_target(path)
+            return
+        try:
+            os.mkdir(path)
+        except OSError as e:
+            QMessageBox.warning(self, "New folder", str(e))
+            return
+        self.ctx.log(f"Created folder {path}")
+        # Reload rather than QFileSystemModel.mkdir(): a directory scan still in
+        # flight can drop a node inserted that way, making the folder vanish.
+        self.target_dir = path
+        self.refresh_mount(reload=True)
 
     def open_explorer(self):
         path = self._current_dir()

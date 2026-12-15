@@ -192,3 +192,15 @@ def test_old_assign_default_is_upgraded(tmp_path):
     assert cfg["ltfs_commands"]["assign"][-1] == "{address}"
     assert cfg["ltfs_commands"]["load"] == ["Custom.exe", "{letter}"]   # user edits kept
     assert "{address}" in path.read_text()
+
+
+def test_folder_name_problem():
+    from tapegui.ui.browse_tab import folder_name_problem
+    assert folder_name_problem("Tax Records 2025") is None
+    assert folder_name_problem("photos.2019") is None
+    assert "contain" in folder_name_problem("a/b")
+    assert "contain" in folder_name_problem('what?')
+    assert "reserved" in folder_name_problem("con")
+    assert "reserved" in folder_name_problem("LPT1.txt")
+    assert "end with" in folder_name_problem("name.")
+    assert folder_name_problem("") is not None
