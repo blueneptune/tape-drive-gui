@@ -21,6 +21,19 @@ basic tape operations still work, but health data (TapeAlert), cartridge memory
 (serial, barcode, load count) and accurate capacity need SCSI pass-through,
 which Windows only allows for admins.
 
+### Desktop / Start menu shortcut
+
+```bash
+./make-shortcut.bat       # or: uv run tapegui --install-shortcuts
+```
+
+This puts a **Tape Drive Manager** icon on the Desktop and in the Start menu.
+It opens the app with no console window, already set to *Run as administrator*
+(so you get one UAC prompt). To pin it, right-click the Start menu entry and
+choose **Pin to taskbar**. The shortcut starts the app directly, so after a
+`git pull`, run `uv sync` (or `run.bat` once) to pick up any new dependencies.
+`uv run tapegui --remove-shortcuts` removes both shortcuts.
+
 Other ways to start it:
 
 | Command | What it does |
@@ -89,6 +102,8 @@ tapegui/
   backend/mock.py     simulated drive + LTFS
   catalog.py          SQLite catalog
   copier.py           tape-friendly copy engine
+  shortcut.py         Windows shortcut creation (icon, run as admin, taskbar ID)
+  assets/             app icon (.ico/.png), drawn by tools/make_icon.py
   ui/                 PySide6 widgets
 tests/                pytest
 ```
