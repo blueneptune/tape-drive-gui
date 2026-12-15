@@ -1,0 +1,44 @@
+[project]
+name = "tape-drive-gui"
+dynamic = ["version"]
+description = "Desktop manager for LTO tape drives on Windows: drive health, LTFS browsing and copying, and a searchable tape catalog"
+readme = "README.md"
+requires-python = ">=3.10"
+keywords = ["lto", "ltfs", "tape", "backup", "pyside6"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Archiving :: Backup",
+]
+dependencies = [
+    "PySide6>=6.6",
+]
+
+[project.scripts]
+# Console launcher: errors and tracebacks show in the terminal.
+tapegui = "tapegui.__main__:main"
+
+[project.gui-scripts]
+# Windowless launcher (like pythonw), for shortcuts.
+tapegui-w = "tapegui.__main__:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "tapegui/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tapegui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

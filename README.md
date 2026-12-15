@@ -6,18 +6,31 @@ searchable catalog of what's on every tape.
 
 ## Setup (Windows)
 
-```bat
-py -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
-run.bat
+Needs [uv](https://docs.astral.sh/uv/). In Git Bash:
+
+```bash
+git clone https://github.com/blueneptune/tape-drive-gui.git
+cd tape-drive-gui
+uv sync          # creates .venv with Python + PySide6, from uv.lock
+./run.bat        # or: cmd //c run.bat
 ```
 
-`run.bat` asks for **Administrator** rights. Without admin, the basic tape
-operations still work, but the health data (TapeAlert), cartridge memory
+`run.bat` asks for **Administrator** rights and runs `uv sync` first, so after a
+`git pull` it picks up any dependency changes on its own. Without admin, the
+basic tape operations still work, but health data (TapeAlert), cartridge memory
 (serial, barcode, load count) and accurate capacity need SCSI pass-through,
 which Windows only allows for admins.
 
-Try it with no drive: `python -m tapegui --mock` (on any OS).
+Other ways to start it:
+
+| Command | What it does |
+|---|---|
+| `uv run tapegui` | Runs in the terminal (not elevated), so errors show there |
+| `uv run tapegui --mock` | Simulated drive, no hardware needed (any OS) |
+| `.venv/Scripts/tapegui-w.exe` | No console window, handy as a shortcut target |
+
+Development: `uv run pytest` runs the tests. Add a dependency with
+`uv add <package>`, which updates `pyproject.toml` and `uv.lock`.
 
 ## Tabs
 
