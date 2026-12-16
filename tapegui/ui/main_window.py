@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from ..backend import DriveState, DriveStatus
 from ..config import DEFAULT_LTFS_COMMANDS
+from .backup_tab import BackupTab
 from .browse_tab import BrowseTab
 from .catalog_tab import CatalogTab
 from .drive_tab import DriveTab
@@ -81,9 +82,11 @@ class MainWindow(QMainWindow):
         self.drive_tab = DriveTab(self)
         self.browse_tab = BrowseTab(self)
         self.catalog_tab = CatalogTab(self)
+        self.backup_tab = BackupTab(self)
         self.tabs = QTabWidget()
         self.tabs.addTab(self.drive_tab, "Drive")
         self.tabs.addTab(self.browse_tab, "Browse (LTFS)")
+        self.tabs.addTab(self.backup_tab, "Backup")
         self.tabs.addTab(self.catalog_tab, "Catalog")
         self.setCentralWidget(self.tabs)
         self.drive_tab.status_changed.connect(self._on_status)
@@ -132,6 +135,8 @@ class MainWindow(QMainWindow):
     def _tab_changed(self, _):
         if self.tabs.currentWidget() is self.browse_tab:
             self.browse_tab.refresh_mount()
+        elif self.tabs.currentWidget() is self.backup_tab:
+            self.backup_tab.refresh()
 
     def _on_status(self, st: DriveStatus):
         self.last_status = st
@@ -206,13 +211,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ catalog indexing
 
-    def index_current_volume(self):
-        if not self.ltfs.is_mounted():
-            return
+    def ask_tape_identity(self, title: str, intro: str = "") -> tuple[str, str, str] | None:
+        """Ask for (serial, barcode, volume name) of the mounted tape, prefilled from the drive."""
         c = self.last_cartridge
         dlg = QDialog(self)
-        dlg.setWindowTitle("Add tape to catalog")
+        dlg.setWindowTitle(title)
         form = QFormLayout(dlg)
+        if intro:
+            lbl = QLabel(intro)
+            lbl.setWordWrap(True)
+            form.addRow(lbl)
         serial = QLineEdit(c.serial if c else "")
         barcode = QLineEdit(c.barcode if c else "")
         volume = QLineEdit(self.ltfs.volume_label())
@@ -233,18 +241,29 @@ class MainWindow(QMainWindow):
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
         form.addRow(bb)
-        if not dlg.exec():
-            return
-        if not (serial.text().strip() or barcode.text().strip() or volume.text().strip()):
-            QMessageBox.warning(self, "Catalog", "Enter at least one way to identify the tape.")
-            return
+        while True:
+            if not dlg.exec():
+                return None
+            ident = (serial.text().strip(), barcode.text().strip(), volume.text().strip())
+            if any(ident):
+                return ident
+            QMessageBox.warning(self, title, "Enter at least one way to identify the tape.")
 
+    def index_current_volume(self):
+        if not self.ltfs.is_mounted():
+            return
+        ident = self.ask_tape_identity("Add tape to catalog")
+        if ident:
+            self.index_tape(*ident)
+
+    def index_tape(self, serial: str, barcode: str, volume: str, then=None, key: str = ""):
+        """Re-read the mounted LTFS volume's file list into the catalog."""
+        c = self.last_cartridge
         cap = c.total_capacity_mib if c else 0
         root = self.ltfs.root()
         self.log(f"Indexing {root} …")
         t = Task("index", lambda task: self.catalog.index_volume(
-            root, serial=serial.text().strip(), barcode=barcode.text().strip(),
-            volume_name=volume.text().strip(), capacity_mib=cap,
+            root, serial=serial, barcode=barcode, volume_name=volume, capacity_mib=cap, key=key,
             progress=lambda n, d: task.report((n, d)), cancelled=task.is_cancelled),
             with_task=True)
         t.progress.connect(lambda p: self.statusBar().showMessage(f"Indexing… {p[0]:,} files  {p[1]}"))
@@ -252,7 +271,35 @@ class MainWindow(QMainWindow):
                                   self.statusBar().showMessage(f"Indexed {n:,} files", 5000),
                                   self.catalog_tab.reload()))
         t.failed.connect(lambda m: (self.log(f"Index failed: {m}"), QMessageBox.warning(self, "Catalog", m)))
+        if then:
+            t.finished.connect(then)
         self.runner.start(t)
+
+    def identify_mounted_tape(self, why: str):
+        """Catalog record of the mounted tape, asking for its details if it's new. None if cancelled."""
+        if not self.ltfs.is_mounted():
+            return None
+        for t in self.catalog.tapes():
+            if self.mounted_tape_matches(t):
+                return t
+        ident = self.ask_tape_identity(
+            "Which tape is this?",
+            f"This tape isn't in the catalog yet. {why} Enter the barcode from the label so you can "
+            "find it on the shelf later.")
+        if not ident:
+            return None
+        c = self.last_cartridge
+        tid = self.catalog.ensure_tape(serial=ident[0], barcode=ident[1], volume_name=ident[2],
+                                       capacity_mib=c.total_capacity_mib if c else 0)
+        return self.catalog.tape(tid)
+
+    def tape_busy(self) -> str:
+        """Why the tape can't take another job right now ("" if it can)."""
+        if self.browse_tab.copy_task:
+            return "A copy is running on the Browse tab."
+        if self.backup_tab.task:
+            return "A backup is running."
+        return ""
 
     # ------------------------------------------------------------ settings
 
@@ -265,12 +312,14 @@ class MainWindow(QMainWindow):
             self.log("Settings saved")
 
     def closeEvent(self, ev):
-        if self.browse_tab.copy_task and QMessageBox.question(
-                self, "Quit", "A copy is still running. Cancel it and quit?") != QMessageBox.Yes:
+        busy = self.tape_busy()
+        if busy and QMessageBox.question(
+                self, "Quit", f"{busy} Cancel it and quit?") != QMessageBox.Yes:
             ev.ignore()
             return
-        if self.browse_tab.copy_task:
-            self.browse_tab.copy_task.cancel()
+        for t in (self.browse_tab.copy_task, self.backup_tab.task):
+            if t:
+                t.cancel()
         self.runner.pool.waitForDone(10_000)
         ev.accept()
 

@@ -22,8 +22,20 @@ class MockWorld:
         self.ltfs_assigned = False
         self.serial = "1A2B3C4D5E"
         self.barcode = "ABC123L6"
+        self.volume = "MOCKVOL"
         self.root = Path(tempfile.mkdtemp(prefix="tapegui-mock-"))
+        self.capacity = 2_300_000 << 20
+        self.preused = (2_300_000 - 1_512_345) << 20     # pretend the tape is partly full
         self._make_sample_tree()
+
+    def used(self) -> int:
+        return self.preused + sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+
+    def insert_new_tape(self, serial: str, barcode: str, capacity: int):
+        """Swap in a blank, already formatted tape (for trying multi-tape backups)."""
+        self.root = Path(tempfile.mkdtemp(prefix="tapegui-mock-"))
+        self.serial, self.barcode, self.capacity, self.preused = serial, barcode, capacity, 0
+        self.volume = barcode
 
     def _make_sample_tree(self):
         rnd = random.Random(6)
@@ -96,10 +108,12 @@ class MockLtfsManager(LtfsManager):
         return self.w.ltfs_assigned and self.w.loaded
 
     def volume_label(self):
-        return "MOCKVOL" if self.is_mounted() else ""
+        return self.w.volume if self.is_mounted() else ""
 
     def usage(self):
-        return (2_300_000 << 20, 1_512_345 << 20) if self.is_mounted() else None
+        if not self.is_mounted():
+            return None
+        return self.w.capacity, max(0, self.w.capacity - self.w.used())
 
     def _exec(self, action, argv, timeout=None):
         time.sleep(0.5)

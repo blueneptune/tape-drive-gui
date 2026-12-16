@@ -450,9 +450,16 @@ class CatalogTab(QWidget):
 
     def delete_tape(self):
         tape = self.tapes.get(self.tape_id)
-        if tape and QMessageBox.question(
-                self, "Remove tape", f"Remove {tape.display_name} and its file list from the catalog?\n"
-                "(Nothing on the tape itself is touched.)") == QMessageBox.Yes:
+        if not tape:
+            return
+        text = (f"Remove {tape.display_name} and its file list from the catalog?\n"
+                "(Nothing on the tape itself is touched.)")
+        n = self.ctx.catalog.backup_file_count(tape.id)
+        if n:
+            text += (f"\n\nBackup jobs wrote {n:,} files to this tape. Once it's removed, the next run of "
+                     "those jobs copies them again (to whichever tape is mounted). Do this if the tape "
+                     "was lost, reused or reformatted.")
+        if QMessageBox.question(self, "Remove tape", text) == QMessageBox.Yes:
             self.ctx.catalog.delete_tape(tape.id)
             self.tape_id, self.folder = None, ""
             self.reload()

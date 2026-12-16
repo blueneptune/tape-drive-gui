@@ -39,6 +39,44 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE INDEX IF NOT EXISTS files_tape ON files(tape_id);
 CREATE INDEX IF NOT EXISTS files_path ON files(path);
+
+-- Backup jobs (see backup.py). They live here so one catalog backup covers everything.
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT UNIQUE NOT NULL,
+    source      TEXT NOT NULL,              -- folder on disk, e.g. D:\\Photos
+    tape_folder TEXT NOT NULL,              -- folder on tape, e.g. "Photos"
+    excludes    TEXT NOT NULL DEFAULT '',   -- one pattern per line
+    verify      INTEGER NOT NULL DEFAULT 1,
+    created_at  REAL
+);
+CREATE TABLE IF NOT EXISTS backup_runs (
+    id           INTEGER PRIMARY KEY,
+    job_id       INTEGER NOT NULL REFERENCES backup_jobs(id) ON DELETE CASCADE,
+    folder       TEXT NOT NULL,             -- dated folder on tape, e.g. "2026-12-16"
+    started_at   REAL,
+    finished_at  REAL,
+    status       TEXT NOT NULL,             -- running, done, partial, needs-tape, cancelled, failed
+    source_files INTEGER,
+    unchanged    INTEGER,
+    message      TEXT
+);
+-- One row per file a run wrote (or failed to). A file counts as backed up for
+-- later runs while a row says ok/verified; removing a tape from the catalog
+-- removes its rows, so those files get backed up again.
+CREATE TABLE IF NOT EXISTS backup_files (
+    run_id    INTEGER NOT NULL REFERENCES backup_runs(id) ON DELETE CASCADE,
+    tape_id   INTEGER REFERENCES tapes(id) ON DELETE CASCADE,
+    rel_path  TEXT NOT NULL,                -- path inside the job's source, "/"-separated
+    size      INTEGER,
+    mtime     REAL,
+    sha256    TEXT,
+    tape_path TEXT,                         -- path on the tape, "/"-separated
+    status    TEXT NOT NULL,                -- ok, verified, verify-failed, error
+    message   TEXT,
+    at        REAL
+);
+CREATE INDEX IF NOT EXISTS backup_files_run ON backup_files(run_id);
 """
 # Created after the upgrade below, because older catalogs lack the column.
 PARENT_INDEX = "CREATE INDEX IF NOT EXISTS files_parent ON files(tape_id, parent)"
@@ -158,6 +196,10 @@ class Catalog:
     def tape(self, tape_id: int) -> TapeRecord | None:
         return next((t for t in self.tapes() if t.id == tape_id), None)
 
+    def backup_file_count(self, tape_id: int) -> int:
+        with closing(self._conn()) as c:
+            return c.execute("SELECT COUNT(*) FROM backup_files WHERE tape_id=?", (tape_id,)).fetchone()[0]
+
     def update_tape(self, tape_id: int, label: str, notes: str):
         with closing(self._conn()) as c, c:
             c.execute("UPDATE tapes SET label=?, notes=? WHERE id=?", (label, notes, tape_id))
@@ -167,14 +209,35 @@ class Catalog:
         with closing(self._conn()) as c, c:
             c.execute("DELETE FROM tapes WHERE id=?", (tape_id,))
 
+    @staticmethod
+    def _upsert_tape(c, key, serial, barcode, volume_name, capacity_mib) -> int:
+        c.execute(
+            "INSERT INTO tapes (key, serial, barcode, volume_name, capacity_mib) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET serial=COALESCE(NULLIF(excluded.serial,''), serial), "
+            "barcode=COALESCE(NULLIF(excluded.barcode,''), barcode), "
+            "volume_name=COALESCE(NULLIF(excluded.volume_name,''), volume_name), "
+            "capacity_mib=COALESCE(NULLIF(excluded.capacity_mib,0), capacity_mib)",
+            (key, serial, barcode, volume_name, capacity_mib))
+        return c.execute("SELECT id FROM tapes WHERE key=?", (key,)).fetchone()[0]
+
+    def ensure_tape(self, *, serial: str = "", barcode: str = "", volume_name: str = "",
+                    capacity_mib: int = 0) -> int:
+        """Id of this tape's catalog record, creating it (with no files yet) if needed."""
+        key = serial or barcode or volume_name
+        if not key:
+            raise ValueError("Need a cartridge serial, barcode or volume name to identify the tape")
+        with closing(self._conn()) as c, c:
+            return self._upsert_tape(c, key, serial, barcode, volume_name, capacity_mib)
+
     # ---------------------------------------------------------------- index
 
     def index_volume(self, root: str, *, serial: str = "", barcode: str = "",
-                     volume_name: str = "", capacity_mib: int = 0,
+                     volume_name: str = "", capacity_mib: int = 0, key: str = "",
                      progress: Callable[[int, str], None] | None = None,
                      cancelled: Callable[[], bool] = lambda: False) -> int:
-        """Walk `root` and replace this tape's file list. Returns file count."""
-        key = serial or barcode or volume_name
+        """Walk `root` and replace this tape's file list. Returns file count.
+        key picks an existing record; by default it's the serial, else barcode, else volume name."""
+        key = key or serial or barcode or volume_name
         if not key:
             raise ValueError("Need a cartridge serial, barcode or volume name to identify the tape")
 
@@ -209,16 +272,9 @@ class Catalog:
 
         self.auto_backup("before-index")
         with closing(self._conn()) as c, c:
-            c.execute(
-                "INSERT INTO tapes (key, serial, barcode, volume_name, capacity_mib, file_count, "
-                "total_bytes, indexed_at) VALUES (?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET serial=excluded.serial, "
-                "barcode=COALESCE(NULLIF(excluded.barcode,''), barcode), "
-                "volume_name=excluded.volume_name, capacity_mib=excluded.capacity_mib, "
-                "file_count=excluded.file_count, total_bytes=excluded.total_bytes, "
-                "indexed_at=excluded.indexed_at",
-                (key, serial, barcode, volume_name, capacity_mib, count, total, time.time()))
-            tape_id = c.execute("SELECT id FROM tapes WHERE key=?", (key,)).fetchone()[0]
+            tape_id = self._upsert_tape(c, key, serial, barcode, volume_name, capacity_mib)
+            c.execute("UPDATE tapes SET file_count=?, total_bytes=?, indexed_at=? WHERE id=?",
+                      (count, total, time.time(), tape_id))
             c.execute("DELETE FROM files WHERE tape_id=?", (tape_id,))
             c.executemany("INSERT INTO files (tape_id, path, size, mtime, is_dir, parent, files_below) "
                           "VALUES (?,?,?,?,?,?,?)",
@@ -311,6 +367,7 @@ class Catalog:
                 closing(self._conn()) as d:
             s.backup(d)
         with closing(self._conn()) as c:       # backups from older versions
+            c.executescript(SCHEMA)
             self._upgrade(c)
             c.execute(PARENT_INDEX)
             c.commit()

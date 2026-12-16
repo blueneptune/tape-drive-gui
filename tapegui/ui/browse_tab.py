@@ -259,7 +259,8 @@ class BrowseTab(QWidget):
 
     def _update_actions(self):
         mounted = self.mounted_root is not None
-        copying = self.copy_task is not None
+        copying = self.copy_task is not None or bool(getattr(self.ctx, "backup_tab", None)
+                                                         and self.ctx.backup_tab.task)
         has_sel = bool(self.tree.selectionModel().selectedRows(0))
         self.btn_restore.setEnabled(mounted and has_sel and not copying)
         for b in (self.btn_backup_files, self.btn_backup_dir, self.btn_mkdir, self.btn_root):
@@ -480,6 +481,10 @@ class BrowseTab(QWidget):
         self._start_copy("Backup", sources, target, to_tape=True)
 
     def _start_copy(self, verb: str, sources: list[str], dest: str, to_tape: bool = False):
+        busy = self.ctx.tape_busy()
+        if busy:
+            QMessageBox.information(self, verb, busy + " Wait for it to finish.")
+            return
         items, dirs = plan_copy(sources, dest)
         total = sum(i.size for i in items)
         if to_tape:

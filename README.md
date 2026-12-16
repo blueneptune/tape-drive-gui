@@ -54,6 +54,7 @@ Development: `uv run pytest` runs the tests. Add a dependency with
   Unassign, Format, Check), then shows the mounted volume. Copies run in a
   single stream with large buffers, which suits tape, and report progress,
   speed and ETA. Unchanged files are skipped.
+- **Backup**: saved jobs that back up a folder to tape (see below).
 - **Catalog**: an offline, Explorer-style view of every tape you've added
   with "Add to catalog" on the Browse tab. Tapes and folders are on the left,
   and the folder contents on the right, with sizes and file counts per folder.
@@ -61,6 +62,35 @@ Development: `uv run pytest` runs the tests. Add a dependency with
   Right-click → "Copy from tape…" restores straight off the tape if it's the one
   mounted; otherwise it tells you which tape to insert. Indexing only reads
   LTFS's in-memory index, so the tape doesn't move.
+
+### Backup jobs
+
+A job says "back up `D:\Photos` into tape folder `Photos`". Click **Back up
+now** with an LTFS tape mounted and it:
+
+1. Scans the folder, skipping the exclude patterns (Thumbs.db, $RECYCLE.BIN,
+   *.tmp and so on, editable per job), and doesn't follow links or junctions.
+2. Copies only files that are new or changed since the last run (by size and
+   modification time) into a dated folder, such as `/Photos/2026-12-16`. Older
+   runs stay as they are, so earlier versions are kept, and nothing on tape is
+   overwritten. A second run on the same day goes into `2026-12-16_2`.
+3. Records every file in the catalog with its SHA-256, which it computes while
+   copying. If **Verify** is on, it then reads each file back from tape and
+   compares. A file that fails verification is copied again on the next run.
+4. Updates the catalog's file list for that tape.
+
+If the tape fills up, the run stops cleanly and asks for another tape. Eject,
+insert the next tape (formatted as LTFS), mount it, and click **Continue on
+mounted tape**. The rest goes into the same dated folder on the new tape, and
+the history shows which tapes a run used. **History** lists every run. Its
+**Report…** button shows totals, the tapes used and any problems, and can save
+them to a file. **Verify on mounted tape** re-checks an older run whenever you
+like.
+
+Jobs and their history are kept in the catalog database, so a catalog backup
+covers them too. If you remove a tape from the catalog (because it was lost or
+reformatted), its files count as not backed up, and the next run copies them
+again.
 
 ### Backing up the catalog
 
@@ -100,7 +130,8 @@ tapegui/
   backend/windows.py  Win32 tape API + IOCTL_SCSI_PASS_THROUGH_DIRECT via ctypes
   backend/ltfs.py     LTFS CLI wrapper
   backend/mock.py     simulated drive + LTFS
-  catalog.py          SQLite catalog
+  catalog.py          SQLite catalog (also holds backup jobs and their history)
+  backup.py           backup jobs: scan, incremental copy, tape spanning, verify
   copier.py           tape-friendly copy engine
   shortcut.py         Windows shortcut creation (icon, run as admin, taskbar ID)
   assets/             app icon (.ico/.png), drawn by tools/make_icon.py
