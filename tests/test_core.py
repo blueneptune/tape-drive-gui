@@ -132,6 +132,14 @@ def test_copy_cancel_removes_partial(tmp_path):
     assert not (tmp_path / "out" / "big").exists()
 
 
+def test_format_serial():
+    from tapegui.ui.browse_tab import format_serial_problem, serial_from_barcode
+    assert serial_from_barcode("ABC123L6") == "ABC123" and serial_from_barcode("abc123l6") == "ABC123"
+    assert serial_from_barcode("") == "" and serial_from_barcode("A-1") == ""
+    assert format_serial_problem("") is None and format_serial_problem("ABC123") is None
+    assert format_serial_problem("ABC12") and format_serial_problem("abc123") and format_serial_problem("ABC-12")
+
+
 def test_ltfs_build(tmp_path):
     cfg = Config(tmp_path / "s.json")
     cfg["ltfs_dir"] = "/opt/ltfs"
@@ -139,7 +147,9 @@ def test_ltfs_build(tmp_path):
     assert m.build("assign") == ["/opt/ltfs/LtfsCmdAssign.exe", "L", "<auto>"]
     assert m.build("assign", address="0.0.2.0")[-1] == "0.0.2.0"
     assert m.build("format", volume_name="BACKUP1")[-1] == "/N:BACKUP1"
-    assert m.build("format")[1:] == ["L"]     # empty optional value is dropped
+    assert m.build("format")[1:] == ["L"]     # empty optional values are dropped
+    assert m.build("format", tape_serial="ABC123", volume_name="Photos 1", eject="/E")[1:] == \
+        ["L", "/S:ABC123", "/N:Photos 1", "/E"]
 
 
 REAL_DRIVES_OUTPUT = """Assigned   Address      Serial                   Status
@@ -187,9 +197,11 @@ def test_old_assign_default_is_upgraded(tmp_path):
     path = tmp_path / "s.json"
     path.write_text(json.dumps({"ltfs_commands": {
         "assign": ["LtfsCmdAssign.exe", "{letter}", "{device_name}"],
+        "format": ["LtfsCmdFormat.exe", "{letter}", "/N:{volume_name}"],
         "load": ["Custom.exe", "{letter}"]}}))
     cfg = Config(path)
     assert cfg["ltfs_commands"]["assign"][-1] == "{address}"
+    assert "/S:{tape_serial}" in cfg["ltfs_commands"]["format"]
     assert cfg["ltfs_commands"]["load"] == ["Custom.exe", "{letter}"]   # user edits kept
     assert "{address}" in path.read_text()
 

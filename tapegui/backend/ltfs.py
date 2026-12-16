@@ -84,14 +84,21 @@ class LtfsManager:
             "device_name": m.group(1).upper() if m else device,
             "address": self.config.data.get("ltfs_address", "").strip() or "<auto>",
             "volume_name": "",
+            "tape_serial": "",
+            "eject": "",
             **{k: v for k, v in values.items() if v is not None},
         }
-        argv = [part.format(**subs) for part in template]
+        argv = []
+        for part in template:
+            arg = part.format(**subs)
+            # Leave out optional bits whose value came out empty: "{eject}" -> "", "/N:{x}" -> "/N:".
+            if "{" in part and (arg == "" or re.fullmatch(r"[-/][A-Za-z]+:", arg)):
+                continue
+            argv.append(arg)
         exe = Path(argv[0])
         if not exe.is_absolute():
             argv[0] = str(Path(self.config["ltfs_dir"]) / exe)
-        # Drop options whose placeholder came out empty (e.g. "/N:").
-        return [a for a in argv if not re.fullmatch(r"[-/][A-Za-z]+:?", a) or a in template]
+        return argv
 
     # -------------------------------------------------------------- drive address
 

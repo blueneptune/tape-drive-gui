@@ -23,13 +23,15 @@ DEFAULT_LTFS_COMMANDS: dict[str, list[str]] = {
     "unassign": ["LtfsCmdUnassign.exe", "{letter}"],
     "load":     ["LtfsCmdLoad.exe", "{letter}"],
     "eject":    ["LtfsCmdEject.exe", "{letter}"],
-    "format":   ["LtfsCmdFormat.exe", "{letter}", "/N:{volume_name}"],
+    # LtfsCmdFormat drive_letter [/S:serial] [/N:volume] [/E] ...  (from the tool's own help)
+    "format":   ["LtfsCmdFormat.exe", "{letter}", "/S:{tape_serial}", "/N:{volume_name}", "{eject}"],
     "check":    ["LtfsCmdCheck.exe", "{letter}"],
 }
 
 # Earlier defaults that turned out wrong; saved copies are upgraded on load.
 OLD_LTFS_DEFAULTS: dict[str, list[list[str]]] = {
     "assign": [["LtfsCmdAssign.exe", "{letter}", "{device_name}"]],
+    "format": [["LtfsCmdFormat.exe", "{letter}", "/N:{volume_name}"]],
 }
 
 DEFAULTS = {

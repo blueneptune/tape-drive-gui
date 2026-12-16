@@ -119,6 +119,14 @@ arguments in a terminal (for example `"C:\Program Files\IBM\LTFS\LtfsCmdAssign.e
 and adjust the template. The exact command line and its output are shown
 in the Log panel.
 
+### Formatting a new tape
+
+Load the tape, click **Assign / Mount** (on a blank tape this just assigns the
+drive letter), then **Format…**. The dialog fills in the tape serial from the
+barcode's first 6 characters (`ABC123L6` → `ABC123`). You can also give a
+volume name, and choose to eject when it's done. It runs
+`LtfsCmdFormat L /S:ABC123 /N:<name> [/E]`.
+
 Files: `%APPDATA%\TapeGUI\settings.json`, `catalog.db` and `catalog-backups\`.
 
 ## Layout

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -8,8 +9,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QDir, QModelIndex, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAbstractFileIconProvider, QDesktopServices
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QFileSystemModel,
-                               QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMenu,
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFileSystemModel, QFormLayout, QHBoxLayout, QLineEdit, QHeaderView, QInputDialog, QLabel, QMenu,
                                QMessageBox, QProgressBar,
                                QPushButton, QStackedWidget, QTreeView, QVBoxLayout, QWidget)
 
@@ -18,6 +19,61 @@ from .tasks import Task
 
 
 INVALID_NAME_CHARS = set('<>:"/\\|?*')
+
+
+def serial_from_barcode(barcode: str) -> str:
+    """LTFS volume serial = the first 6 characters of the barcode (ABC123L6 -> ABC123)."""
+    b = barcode.strip().upper()
+    return b[:6] if re.fullmatch(r"[A-Z0-9]{6}", b[:6]) else ""
+
+
+def format_serial_problem(serial: str) -> str | None:
+    if serial and not re.fullmatch(r"[A-Z0-9]{6}", serial):
+        return "The tape serial must be exactly 6 characters: capital letters A–Z and digits."
+    return None
+
+
+class FormatDialog(QDialog):
+    def __init__(self, barcode: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Format tape as LTFS")
+        form = QFormLayout(self)
+        warn = QLabel("<b>This erases everything on the loaded tape.</b> The drive must be assigned "
+                      "(Assign / Mount) with the tape loaded. Formatting takes a few minutes.")
+        warn.setWordWrap(True)
+        form.addRow(warn)
+        self.serial = QLineEdit(serial_from_barcode(barcode))
+        self.serial.setMaxLength(6)
+        self.serial.setPlaceholderText("e.g. ABC123")
+        self.serial.textEdited.connect(lambda t: self.serial.setText(t.upper()))
+        hint = QLabel("Use the first 6 characters of the barcode label (ABC123L6 → ABC123), so the "
+                      "tape is known by the same name everywhere." +
+                      ("" if barcode else " Leave empty to let LTFS choose."))
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        self.volume = QLineEdit()
+        self.volume.setPlaceholderText("optional, e.g. Photos 2026")
+        self.eject = QCheckBox("Eject the tape when formatting is done")
+        form.addRow("Tape serial:", self.serial)
+        form.addRow("", hint)
+        form.addRow("Volume name:", self.volume)
+        form.addRow("", self.eject)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Format…")
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def _ok(self):
+        problem = format_serial_problem(self.serial.text().strip())
+        if problem:
+            QMessageBox.warning(self, self.windowTitle(), problem)
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        return {"tape_serial": self.serial.text().strip(), "volume_name": self.volume.text().strip(),
+                "eject": "/E" if self.eject.isChecked() else ""}
 
 
 def folder_name_problem(name: str) -> str | None:
@@ -276,15 +332,19 @@ class BrowseTab(QWidget):
     def ltfs_action(self, action: str):
         values = {}
         if action == "format":
-            name, ok = QInputDialog.getText(self, "Format LTFS",
-                                            "Volume name (optional):")
-            if not ok:
+            c = self.ctx.last_cartridge
+            dlg = FormatDialog(c.barcode if c else "", self)
+            if not dlg.exec():
                 return
-            values["volume_name"] = name.strip()
+            values.update(dlg.values())
             argv = self.ctx.ltfs.build(action, **values)
+            mounted = self.ctx.ltfs.is_mounted()
+            label = self.ctx.ltfs.volume_label() if mounted else ""
+            extra = (f"\n\nThe tape mounted now{f' (“{label}”)' if label else ''} already holds an LTFS "
+                     "volume. Its files will be gone.") if mounted else ""
             if QMessageBox.warning(
                     self, "Format LTFS",
-                    "This ERASES the loaded tape and formats it as LTFS.\n\n"
+                    f"This ERASES the loaded tape and formats it as LTFS.{extra}\n\n"
                     f"Command:\n{subprocess.list2cmdline(argv)}\n\nContinue?",
                     QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
                 return
