@@ -71,6 +71,12 @@ def main() -> int:
     test_root = os.path.join(tape, "_tapegui_test")
     t = os.path.join(test_root, "2026-12-29", "sub")
     step("mkdir on tape", lambda: os.makedirs(t, exist_ok=True) or t)
+    # The shortcut the first backup version used; the LTFS driver is expected to refuse it.
+    step("Path.mkdir(parents=True) on tape (expected to FAIL on LTFS)",
+         lambda: Path(test_root, "deep", "er").mkdir(parents=True, exist_ok=True))
+    from tapegui.copier import make_dirs
+    step("make_dirs on tape (what backups use now)",
+         lambda: make_dirs(Path(test_root, "deep2", "er")) or "created")
 
     def wr():
         p = os.path.join(t, "x.bin")

@@ -28,11 +28,13 @@ from pathlib import Path
 from typing import Callable
 
 from .catalog import Catalog
+from .copier import make_dirs
 
 DEFAULT_EXCLUDES = [
-    "Thumbs.db", "desktop.ini", ".DS_Store", "~$*", "*.tmp",
+    "Thumbs.db", "desktop.ini", ".DS_Store", "~$*", "*.tmp", "@eaDir",
     "$RECYCLE.BIN", "System Volume Information", "pagefile.sys", "hiberfil.sys", "swapfile.sys",
 ]
+FAIL_FAST = 25             # stop a run whose first this-many files all fail the same way
 MTIME_SLACK = 2.0          # seconds; FAT and some copies round timestamps
 CHECK_FREE_EVERY = 1 << 30  # re-read the tape's free space after this many bytes
 
@@ -107,6 +109,7 @@ class Outcome:
     verify_failed: list[str] = field(default_factory=list)
     remaining_files: int = 0
     remaining_bytes: int = 0
+    message: str = ""
 
 
 # ---------------------------------------------------------------------- source scan
@@ -314,8 +317,10 @@ def run_folder_name(base: Path, when: dt.datetime | None = None) -> str:
     return name
 
 
-def _is_disk_full(e: OSError) -> bool:
-    return e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112)
+def _is_disk_full(e: BaseException) -> bool:
+    if isinstance(e, StepError):
+        e = e.err
+    return isinstance(e, OSError) and (e.errno == errno.ENOSPC or getattr(e, "winerror", None) in (39, 112))
 
 
 @dataclass
@@ -341,29 +346,71 @@ def preview(store: BackupStore, job: BackupJob, *, progress=None, cancelled=lamb
 
 # ---------------------------------------------------------------------- copy + verify
 
+class StepError(Exception):
+    """An OSError, labelled with the step it happened in."""
+
+    def __init__(self, step: str, err: OSError):
+        super().__init__(f"{step}: {err}")
+        self.step, self.err = step, err
+
+    def describe(self) -> str:
+        e = self.err
+        text = e.strerror or str(e)
+        code = getattr(e, "winerror", None)
+        return f"{self.step}: {text}" + (f" (Windows error {code})" if code else "")
+
+
+def describe_error(e: BaseException) -> str:
+    if isinstance(e, StepError):
+        return e.describe()
+    if isinstance(e, OSError):
+        code = getattr(e, "winerror", None)
+        return (e.strerror or str(e)) + (f" (Windows error {code})" if code else "")
+    return str(e)
+
+
 def _copy_hashing(src: str, dst: Path, buf: bytearray, on_bytes: Callable[[int], None],
                   cancelled: Callable[[], bool]) -> str:
     view = memoryview(buf)
     h = hashlib.sha256()
     try:
-        with open(src, "rb", buffering=0) as fi, open(dst, "wb", buffering=0) as fo:
-            while True:
-                if cancelled():
-                    raise InterruptedError("Backup cancelled")
-                r = fi.readinto(buf)
-                if not r:
-                    break
-                h.update(view[:r])
-                fo.write(view[:r])
-                on_bytes(r)
+        fi = open(src, "rb", buffering=0)
+    except OSError as e:
+        raise StepError("opening source file", e) from e
+    created = False
+    try:
+        with fi:
+            try:
+                fo = open(dst, "wb", buffering=0)
+            except OSError as e:
+                raise StepError("creating file on tape", e) from e
+            created = True
+            with fo:
+                while True:
+                    if cancelled():
+                        raise InterruptedError("Backup cancelled")
+                    try:
+                        r = fi.readinto(buf)
+                    except OSError as e:
+                        raise StepError("reading source file", e) from e
+                    if not r:
+                        break
+                    h.update(view[:r])
+                    try:
+                        fo.write(view[:r])
+                    except OSError as e:
+                        raise StepError("writing to tape", e) from e
+                    on_bytes(r)
     except BaseException:
-        try:
-            dst.unlink(missing_ok=True)   # never leave a partial file behind
-        except OSError:
-            pass
+        if created:
+            try:
+                dst.unlink(missing_ok=True)   # never leave a partial file behind
+            except OSError:
+                pass
         raise
     try:
-        os.utime(dst, ns=(os.stat(src).st_atime_ns, os.stat(src).st_mtime_ns))
+        st = os.stat(src)
+        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
     except OSError:
         pass
     return h.hexdigest()
@@ -428,7 +475,7 @@ def verify_files(store: BackupStore, rows: list[tuple], tape_root: str, *, buffe
         except InterruptedError:
             break
         except OSError as e:
-            good, why = False, f"can't read back: {e.strerror or e}"
+            good, why = False, f"can't read back: {describe_error(e)}"
         updates.append(("verified" if good else "verify-failed", why, tape_path))
         if good:
             ok += 1
@@ -525,6 +572,8 @@ def run_backup(store: BackupStore, job: BackupJob, *, tape_id: int, tape_root: s
 
     status = "done"
     stopped_at = len(todo)
+    made: set[Path] = set()           # folders known to exist on tape
+    failures = 0                      # files that failed before any succeeded
     try:
         for i, f in enumerate(todo):
             if cancelled():
@@ -545,18 +594,30 @@ def run_backup(store: BackupStore, job: BackupJob, *, tape_id: int, tape_root: s
             target = dest.joinpath(*f.rel.split("/"))
             tape_path = f"{tape_folder}/{f.rel}"
             try:
-                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.parent not in made:
+                    try:
+                        make_dirs(target.parent)
+                    except OSError as e:
+                        raise StepError("creating folder on tape", e) from e
+                    made.add(target.parent)
                 sha = _copy_hashing(f.path, target, buf, meter.add, cancelled)
             except InterruptedError:
                 raise
-            except OSError as e:
+            except (OSError, StepError) as e:
                 if _is_disk_full(e):
                     status, stopped_at = "needs-tape", i
                     break
-                msg = e.strerror or str(e)
+                msg = describe_error(e)
                 out.errors.append(f"{f.rel}: {msg}")
                 record(f, None, None, "error", msg)
                 meter.file(f.rel, done=True)
+                if out.copied == 0:
+                    failures += 1
+                    if failures >= FAIL_FAST:
+                        status, stopped_at = "failed", i + 1
+                        out.message = (f"Stopped: the first {FAIL_FAST} files all failed. "
+                                       f"Last error: {msg}")
+                        break
                 continue
             free -= f.size
             since_check += f.size
@@ -570,7 +631,7 @@ def run_backup(store: BackupStore, job: BackupJob, *, tape_id: int, tape_root: s
     finally:
         commit()
 
-    if status == "needs-tape":
+    if status in ("needs-tape", "failed"):
         rest = todo[stopped_at:]
         out.remaining_files, out.remaining_bytes = len(rest), sum(f.size for f in rest)
 
@@ -586,6 +647,6 @@ def run_backup(store: BackupStore, job: BackupJob, *, tape_id: int, tape_root: s
         status = "partial"
     out.status = status
     msg = {"needs-tape": f"Tape full: {out.remaining_files} files still to back up",
-           "cancelled": "Cancelled"}.get(status, "")
+           "cancelled": "Cancelled", "failed": out.message}.get(status, "")
     store.finish_run(run_id, status, len(files), unchanged, msg)
     return out

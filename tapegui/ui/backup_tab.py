@@ -512,6 +512,12 @@ class BackupTab(QWidget):
                 "2. Write the barcode on this tape's label if it isn't there.\n"
                 "3. Insert another tape (format it as LTFS if it's new) and click Assign / Mount.\n"
                 "4. Come back here and click Continue on mounted tape.")
+        elif out.status == "failed":
+            QMessageBox.warning(
+                self, job.name,
+                f"{out.message}\n\nThe backup stopped rather than fail on every file. Nothing was lost; "
+                "fix the problem and run it again. The report lists the files and errors.")
+            self._after_task(lambda: self.show_report(out.run_id))
         elif out.status == "cancelled":
             QMessageBox.information(self, job.name, f"Backup cancelled. {out.copied:,} files were written and "
                                     "are recorded; the next run carries on from there.")

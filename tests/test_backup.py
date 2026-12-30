@@ -130,3 +130,54 @@ def test_catalog_restore_keeps_backup_tables(tmp_path):
     assert store.jobs() == []
     cat.restore_from(bk)
     assert [j.name for j in store.jobs()] == ["Docs"] and store.runs(store.jobs()[0].id)[0].files == 3
+
+
+def ltfs_like_mkdir(real):
+    """Like the IBM LTFS driver: a missing parent gives 'The parameter is incorrect', not ENOENT."""
+    def fake(path, *a, **k):
+        if not os.path.isdir(os.path.dirname(os.fspath(path))):
+            raise OSError(22, "The parameter is incorrect")
+        return real(path, *a, **k)
+    return fake
+
+
+def test_folders_created_top_down_on_ltfs_like_driver(tmp_path, monkeypatch):
+    src, tape, cat, store, job, tid, usage = setup(tmp_path)
+    monkeypatch.setattr(os, "mkdir", ltfs_like_mkdir(os.mkdir))
+    import pytest
+    with pytest.raises(OSError):                     # the shortcut that broke on the real drive
+        (tape / "x" / "y").mkdir(parents=True, exist_ok=True)
+    out = run_backup(store, job, tape_id=tid, tape_root=str(tape), usage=usage, now=DAY1)
+    assert out.status == "done" and out.copied == 3, out.errors
+    assert (tape / "Docs" / "2026-12-16" / "a" / "two.txt").exists()
+
+
+def test_browse_copy_on_ltfs_like_driver(tmp_path, monkeypatch):
+    from tapegui.copier import copy_items, plan_copy
+    src = tmp_path / "src"
+    make_src(src)
+    dest = tmp_path / "tape" / "deep" / "er"
+    monkeypatch.setattr(os, "mkdir", ltfs_like_mkdir(os.mkdir))
+    items, dirs = plan_copy([str(src)], dest)
+    res = copy_items(items, dirs)
+    assert not res.errors and (dest / "src" / "a" / "one.txt").exists()
+
+
+def test_stops_early_when_every_file_fails(tmp_path, monkeypatch):
+    src, tape, cat, store, job, tid, usage = setup(tmp_path)
+    import tapegui.backup as b
+    monkeypatch.setattr(b, "FAIL_FAST", 2)
+
+    def broken(path):
+        raise OSError(22, "The parameter is incorrect")
+    monkeypatch.setattr(b, "make_dirs", broken)
+    out = run_backup(store, job, tape_id=tid, tape_root=str(tape), usage=usage, now=DAY1)
+    assert out.status == "failed" and out.copied == 0 and len(out.errors) == 2
+    assert "creating folder on tape: The parameter is incorrect" in out.errors[0]
+    assert "first 2 files all failed" in out.message and out.remaining_files == 1
+    run = store.runs(job.id)[0]
+    assert run.status == "failed" and "Last error" in run.message
+    # nothing is recorded as backed up, so the next run tries them all again
+    monkeypatch.undo()
+    out2 = run_backup(store, job, tape_id=tid, tape_root=str(tape), usage=usage, now=DAY2)
+    assert out2.copied == 3

@@ -66,6 +66,29 @@ def plan_copy(sources: list[str | Path], dest_dir: str | Path) -> tuple[list[Cop
     return items, dirs
 
 
+def make_dirs(path: str | Path) -> None:
+    """Create a folder and any missing parents, top-down, one level at a time.
+
+    Path.mkdir(parents=True) relies on Windows answering "path not found" for a
+    missing parent; the IBM LTFS driver answers "The parameter is incorrect"
+    instead, so that shortcut fails there. Creating each level in order doesn't
+    depend on the error code."""
+    path = Path(path)
+    missing = []
+    p = path
+    while not os.path.isdir(p):
+        missing.append(p)
+        if p.parent == p:
+            break
+        p = p.parent
+    for d in reversed(missing):
+        try:
+            os.mkdir(d)
+        except OSError:
+            if not os.path.isdir(d):
+                raise
+
+
 def _identical(src: Path, dst: Path) -> bool:
     try:
         a, b = src.stat(), dst.stat()
@@ -79,7 +102,7 @@ def copy_items(items: list[CopyItem], dirs: list[Path], *, buffer_bytes: int = 8
                progress: Callable[[CopyProgress], None] | None = None,
                cancelled: Callable[[], bool] = lambda: False) -> CopyResult:
     for d in dirs:
-        d.mkdir(parents=True, exist_ok=True)
+        make_dirs(d)
 
     total = sum(i.size for i in items)
     done = copied = skipped = 0
@@ -105,7 +128,7 @@ def copy_items(items: list[CopyItem], dirs: list[Path], *, buffer_bytes: int = 8
             done += item.size
             emit(n + 1, str(item.src))
             continue
-        item.dst.parent.mkdir(parents=True, exist_ok=True)
+        make_dirs(item.dst.parent)
         try:
             with open(item.src, "rb", buffering=0) as fi, open(item.dst, "wb", buffering=0) as fo:
                 while True:
