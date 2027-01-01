@@ -77,6 +77,9 @@ CREATE TABLE IF NOT EXISTS backup_files (
     at        REAL
 );
 CREATE INDEX IF NOT EXISTS backup_files_run ON backup_files(run_id);
+-- Verify updates rows by path: without this each update scans the whole run,
+-- which on a run of ~800k files takes days.
+CREATE INDEX IF NOT EXISTS backup_files_tape_path ON backup_files(run_id, tape_id, tape_path);
 """
 # Created after the upgrade below, because older catalogs lack the column.
 PARENT_INDEX = "CREATE INDEX IF NOT EXISTS files_parent ON files(tape_id, parent)"

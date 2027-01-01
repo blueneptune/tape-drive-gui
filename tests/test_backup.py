@@ -181,3 +181,15 @@ def test_stops_early_when_every_file_fails(tmp_path, monkeypatch):
     monkeypatch.undo()
     out2 = run_backup(store, job, tape_id=tid, tape_root=str(tape), usage=usage, now=DAY2)
     assert out2.copied == 3
+
+
+def test_verify_update_uses_index(tmp_path):
+    """Saving verify results must look rows up by path, not scan the whole run:
+    a full LTO-6 run has ~800k files and the scan made it take days."""
+    from contextlib import closing
+    cat = Catalog(tmp_path / "c.db")
+    with closing(cat._conn()) as c:
+        plan = " ".join(str(r) for r in c.execute(
+            "EXPLAIN QUERY PLAN UPDATE backup_files SET status=?, message=? WHERE run_id=? AND tape_id=? "
+            "AND tape_path=?", ("verified", "", 1, 1, "a/b")))
+    assert "backup_files_tape_path" in plan

@@ -459,33 +459,45 @@ class _Meter:
             self.cb(Progress(**vars(self.p)))
 
 
-def verify_files(store: BackupStore, rows: list[tuple], tape_root: str, *, buffer_bytes: int,
-                 progress=None, cancelled=lambda: False) -> tuple[int, list[str], list[tuple]]:
+VERIFY_SAVE_EVERY = 1000
+
+
+def verify_files(store: BackupStore, rows: list[tuple], tape_root: str, *, run_id: int, tape_id: int,
+                 buffer_bytes: int, progress=None, cancelled=lambda: False) -> tuple[int, list[str]]:
     """Read files back from the mounted tape and compare SHA-256 with what was written.
-    rows are (rel_path, size, sha256, tape_id, tape_path, status, message)."""
+    rows are (rel_path, size, sha256, tape_id, tape_path, status, message). Results are
+    saved to the catalog as it goes, so a cancel or crash keeps what was checked."""
     meter = _Meter("verify", sum(r[1] or 0 for r in rows), len(rows), progress)
     ok, bad = 0, []
-    updates = []
-    for rel, _size, sha, _tid, tape_path, _st, _msg in rows:
-        meter.file(rel)
-        path = os.path.join(tape_root, *tape_path.split("/"))
-        try:
-            got = hash_file(path, buffer_bytes, meter.add, cancelled)
-            good, why = got == sha, "" if got == sha else "checksum differs from what was written"
-        except InterruptedError:
-            break
-        except OSError as e:
-            good, why = False, f"can't read back: {describe_error(e)}"
-        updates.append(("verified" if good else "verify-failed", why, tape_path))
-        if good:
-            ok += 1
-        else:
-            bad.append(f"{rel}: {why}")
-        meter.file(rel, done=True)
-    return ok, bad, updates
+    updates: list[tuple] = []
+    try:
+        for rel, _size, sha, _tid, tape_path, _st, _msg in rows:
+            meter.file(rel)
+            path = os.path.join(tape_root, *tape_path.split("/"))
+            try:
+                got = hash_file(path, buffer_bytes, meter.add, cancelled)
+                good, why = got == sha, "" if got == sha else "checksum differs from what was written"
+            except InterruptedError:
+                break
+            except OSError as e:
+                good, why = False, f"can't read back: {describe_error(e)}"
+            updates.append(("verified" if good else "verify-failed", why, tape_path))
+            if len(updates) >= VERIFY_SAVE_EVERY:
+                _apply_verify(store, run_id, tape_id, updates)
+                updates = []
+            if good:
+                ok += 1
+            else:
+                bad.append(f"{rel}: {why}")
+            meter.file(rel, done=True)
+    finally:
+        _apply_verify(store, run_id, tape_id, updates)
+    return ok, bad
 
 
 def _apply_verify(store: BackupStore, run_id: int, tape_id: int, updates: list[tuple]):
+    if not updates:
+        return
     with closing(store._conn()) as c, c:
         c.executemany("UPDATE backup_files SET status=?, message=? WHERE run_id=? AND tape_id=? "
                       "AND tape_path=?", ((st, msg, run_id, tape_id, tp) for st, msg, tp in updates))
@@ -497,9 +509,8 @@ def verify_run_on_tape(store: BackupStore, run_id: int, tape_id: int, tape_root:
     """Verify the files of a run that are on this tape. Returns (ok, problems, files on other tapes)."""
     rows = [r for r in store.run_files(run_id, ("ok", "verified", "verify-failed")) if r[2]]
     here = [r for r in rows if r[3] == tape_id]
-    ok, bad, updates = verify_files(store, here, tape_root, buffer_bytes=buffer_bytes,
-                                    progress=progress, cancelled=cancelled)
-    _apply_verify(store, run_id, tape_id, updates)
+    ok, bad = verify_files(store, here, tape_root, run_id=run_id, tape_id=tape_id,
+                           buffer_bytes=buffer_bytes, progress=progress, cancelled=cancelled)
     if cancelled():
         raise InterruptedError("Verify cancelled")
     return ok, bad, len(rows) - len(here)
@@ -636,9 +647,8 @@ def run_backup(store: BackupStore, job: BackupJob, *, tape_id: int, tape_root: s
         out.remaining_files, out.remaining_bytes = len(rest), sum(f.size for f in rest)
 
     if job.verify and written and status != "cancelled":
-        ok, bad, updates = verify_files(store, written, tape_root, buffer_bytes=buffer_bytes,
-                                        progress=progress, cancelled=cancelled)
-        _apply_verify(store, run_id, tape_id, updates)
+        ok, bad = verify_files(store, written, tape_root, run_id=run_id, tape_id=tape_id,
+                               buffer_bytes=buffer_bytes, progress=progress, cancelled=cancelled)
         out.verified, out.verify_failed = ok, bad
         if cancelled():
             status = "cancelled"
